@@ -13,8 +13,7 @@ const chapter: Chapter = {
   short: "The lab",
   colour: "#2fd3b0",
   title: "Concurrency bugs, *on replay*.",
-  thesis:
-    "The lab runtime runs your async code on virtual time with a seeded scheduler. One seed is one schedule, on every run and every machine. An explorer tries the schedules a seed would never reach, and 24 oracles check what the runtime promised after each run.",
+  thesis: `Your async code on virtual time with a seeded scheduler: one seed, one schedule, on every machine. An explorer walks every schedule, and ${facts.oracles.all.length} oracles check every run.`,
   sections: [
     ["explore", "Find the bug, prove the fix"],
     ["seeds", "Same seed, same world"],
@@ -36,8 +35,7 @@ function explore(o: LabInput) {
     id: "explore",
     eyebrow: "Schedule search",
     title: "Find the bug, *then prove the fix*.",
-    kicker:
-      "Three tasks each read a shared counter, yield, and write back one more. The lab's exact explorer runs every order the scheduler could pick, keeps the failing ones with a receipt that replays them, and reports when no order is left untried. Then hold a mutex across the window and search again.",
+    kicker: "Three tasks read a shared counter, yield, and write back one more: a lost update. The explorer runs every schedule, keeps a receipt that replays each failure, then proves the mutex fix.",
     body: figure({
       name: "explore",
       kind: "live",
@@ -54,7 +52,7 @@ ${sized({ className: "ex-il", wrap: "div", tag: "div", attrs: 'data-out="il"' },
 ${sized({ className: "ex-replay", attrs: 'data-out="replay"' }, EXPLORE_SAY.replay(run), [EXPLORE_SAY.replay(o.explore.fixed)])}
 </div>
 </div>`,
-      note: `${EXPLORE_SAY.sweep(run)} Random seeds find a bug like this often; only the exhaustive search can say it is gone. \`ExactScheduleExplorer\` enumerates schedules without merging equivalent ones, so keep these programs small.`,
+      note: `${EXPLORE_SAY.sweep(run)} Seeds find a bug fast; \`ExactScheduleExplorer\` proves the fix by running every schedule there is.`,
     }),
   });
 }
@@ -66,7 +64,7 @@ function seeds(o: LabInput) {
     eyebrow: "Deterministic replay",
     title: "Same seed, *same world*.",
     kicker:
-      "Three producers push A, B and C into a shared log, yielding between pushes. Each seed picks a different order, and the same seed always picks the same one. The trace class is the same for every seed: the log is plain shared memory the runtime can't observe, so it sees no dependency between the producers and counts every order as equivalent.",
+      "Three producers push A, B and C into a shared log, yielding between pushes. Each seed picks its own order, and the same seed picks the same order on every run, on every machine.",
     body: figure({
       name: "seeds",
       kind: "live",
@@ -90,7 +88,7 @@ function oracleWall() {
     id: "oracles",
     eyebrow: "Oracles",
     title: `${facts.oracles.all.length} invariants, *checked* after every run.`,
-    kicker: `The lab ends each run with a report from its oracles. ${facts.oracles.fed.length} of them are fed from the runtime's own state on every run: leaks, quiescence, the cancel protocol, race drains, finalizers, deadlines, supervision and replies. The other ${facts.oracles.all.length - facts.oracles.fed.length} check what a test feeds them by hand.`,
+    kicker: "Leaks, quiescence, the cancel protocol, race drains, finalizers, deadlines, supervision: every lab run ends with a verdict from each.",
     body: figure({
       name: "oracles",
       todo: "Every oracle in the registry",

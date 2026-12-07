@@ -4,10 +4,31 @@
  * resolved. Written by the build for the recorded run and by the page for each new one, from the same
  * function, so the markup has the same rows every time and the figure keeps its height.
  */
-import { lane, oblPhase, span, under } from "./heromap";
-import type { HeroRegion, HeroRun } from "./scenes";
+import type { HeroObligation, HeroRegion, HeroRun, HeroTask } from "./scenes";
 import { shownTime } from "./scenes";
 import { count } from "./views";
+
+/** The run's whole span: from the first spawn to the last region closing. */
+export const span = (run: HeroRun) => Math.max(run.report.now_ns, ...run.regions.map((r) => r.closed ?? 0), ...run.tasks.map((t) => t.completed), 1);
+/** Whether region `inner` is `outer` or inside it. */
+function under(run: HeroRun, inner: string, outer: string): boolean {
+  for (let at: string | null = inner; at; at = run.regions.find((r) => r.id === at)?.parent ?? null) if (at === outer) return true;
+  return false;
+}
+function oblPhase(o: HeroObligation, t: number) {
+  if (t < o.reserved) return "none";
+  if (t < o.resolved) return "held";
+  return o.state;
+}
+/** Where a task's lane segments run, as fractions of the run: running, then cancelling. */
+function lane(k: HeroTask, total: number, t: number) {
+  const end = Math.min(t, k.completed);
+  const f = (x: number) => Math.max(0, Math.min(1, x / total));
+  // Never cancelled, or not yet: all of it is running.
+  if (k.cancel_requested === null || end < k.cancel_requested)
+    return { run: [f(k.spawned), f(Math.max(k.spawned, end))] as const, cancel: [f(end), f(end)] as const };
+  return { run: [f(k.spawned), f(k.cancel_requested)] as const, cancel: [f(k.cancel_requested), f(end)] as const };
+}
 
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const v = (x: number) => x.toFixed(4);

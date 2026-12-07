@@ -253,15 +253,22 @@ export interface SuperviseRun {
 
 /* ---------- RaptorQ ---------- */
 export const RAPTORQ = { bytes: 16384, symbol_size: 1024, repair: 8, drop: 6, seed: 42 };
-export const raptorqRequest = (drop = RAPTORQ.drop, repair = RAPTORQ.repair, seed = RAPTORQ.seed) => ({
-  op: "raptorq",
-  bytes: RAPTORQ.bytes,
-  symbol_size: RAPTORQ.symbol_size,
-  repair,
-  drop,
-  seed,
-});
+/** The most bytes a page may send as its own payload. */
+export const RAPTORQ_MAX_PAYLOAD = 256 * 1024;
+/**
+ * Without a payload the engine encodes `RAPTORQ.bytes` seeded random bytes. With one (standard base64, padded;
+ * at most `RAPTORQ_MAX_PAYLOAD` bytes once decoded) it encodes those bytes instead, and the request asks for
+ * them back: `decoded` in the response is the recovered bytes, base64, present only when they were recovered
+ * (the engine has checked them against the payload, byte for byte). The same seed and size drop the same symbols
+ * either way.
+ */
+export const raptorqRequest = (drop = RAPTORQ.drop, repair = RAPTORQ.repair, seed = RAPTORQ.seed, payload?: string, symbol_size = RAPTORQ.symbol_size) =>
+  payload === undefined
+    ? { op: "raptorq", bytes: RAPTORQ.bytes, symbol_size, repair, drop, seed }
+    : { op: "raptorq", payload, return_bytes: true, symbol_size, repair, drop, seed };
 export interface RaptorqRun {
+  /** The payload's length. */
+  bytes: number;
   k: number;
   intermediate_l: number;
   repair: number;
@@ -272,7 +279,324 @@ export interface RaptorqRun {
   recovered: boolean;
   detail: string;
   symbols: { esi: number; source: boolean; dropped: boolean }[];
+  /** The recovered bytes, base64: only when the request asked for them (`return_bytes`, which `raptorqRequest` sets with a payload) and they were recovered. */
+  decoded?: string;
   encode_ms: number;
   decode_ms: number;
+  engine_ms: number;
+}
+/** The page's RaptorQ figure: a 160 × 120 RGB picture (57,600 bytes) in 960-byte symbols (two rows each, so K = 60). */
+export const FOUNTAIN = { width: 160, height: 120, symbol: 960, repair: 20, repairMax: 40, loss: 20, lossMax: 50, seed: 42 };
+
+/* ---------- The storm: a busy server, cancelled mid-storm ---------- */
+/**
+ * Requests arrive across 320 ms (seeded: mostly uniform, a quarter in three short bursts). The server's listener
+ * gives each one it accepts a region of its own, with a handler (a send permit), a database call (a transaction)
+ * and, for about a third, an upload (an I/O operation). At `cancel_ms` the server's region is cancelled: the
+ * listener stops accepting, every open request's tasks see the cancel, do their cleanup (a 503, a rollback, a note
+ * to the peer: real virtual time), abort their obligations and end; each request's region finalizes and closes, and
+ * the server closes last. `cancel_ms` is clamped to 0..1000 and echoed as run.
+ */
+export const STORM = { requests: 96, at: 160, seed: 7, min: 0, max: 600, step: 10 };
+export const STORM_COUNTS = [32, 96, 256] as const;
+export type StormCancel = "server" | "none";
+export const stormRequest = (requests = STORM.requests, cancel: StormCancel = "server", at = STORM.at, seed = STORM.seed) => ({
+  op: "storm",
+  requests,
+  cancel,
+  cancel_ms: at,
+  seed,
+});
+/** One request, in arrival order. A request that arrives after the cancel is refused: `accepted` false, no region, no tasks. */
+export interface StormRequest {
+  arrival: number;
+  accepted: boolean;
+  /** Its region's lifetime, from the runtime's trace (`close_begin`: the close or the cancel began). */
+  opened: number | null;
+  cancel_requested: number | null;
+  close_begin: number | null;
+  closed: number | null;
+  /** Indexes into `StormRun.tasks`. */
+  tasks: number[];
+}
+/** One of a request's tasks. Times from the trace; `cleanup_ns` is when its cleanup ended, null if it never saw a cancel. */
+export interface StormTask {
+  /** Index into `StormRun.requests`. */
+  r: number;
+  kind: "handler" | "db" | "upload";
+  spawned: number;
+  cancel_requested: number | null;
+  cleanup_ns: number | null;
+  completed: number;
+  outcome: "ok" | "err" | "cancelled" | "panicked";
+}
+export interface StormObligation {
+  /** Index into `StormRun.requests`. */
+  r: number;
+  /** Index into `StormRun.tasks`: the task that held it. */
+  task: number;
+  /** "send_permit" (handler), "transaction" (db) or "io_op" (upload). */
+  kind: string;
+  reserved: number;
+  resolved: number;
+  state: "committed" | "aborted" | "leaked";
+}
+export interface StormRun {
+  requests: StormRequest[];
+  tasks: StormTask[];
+  obligations: StormObligation[];
+  /** Each region's finalizer, run after its tasks drained: `r` a request, null the server. */
+  finalizers: { r: number | null; start: number; end: number }[];
+  server: { opened: number; cancel_requested: number | null; close_begin: number | null; closed: number | null };
+  totals: { requests: number; accepted: number; refused: number; tasks: number; ok: number; cancelled: number; obligations: number; committed: number; aborted: number; leaked: number };
+  report: Report;
+  events_count: number;
+  engine_ms: number;
+}
+
+/* ---------- Hedged requests: the tail, and the losers drained ---------- */
+/**
+ * The same requests twice, over the same seeded replica latencies (usually 6–30 ms, `slow_pct` percent of the
+ * time 180–600 ms), arriving one per virtual millisecond. Baseline: the primary alone. Hedged: if the primary has
+ * not answered within `hedge_ms`, a backup starts; the first answer wins, and the loser is cancelled and drained
+ * (its lease aborted, its region closed) before the request returns. `extra_load_pct` is the backups started, as a
+ * percentage of requests (two decimals). `report` is the hedged run's.
+ */
+export const HEDGE = { requests: 800, hedge_ms: 40, slow_pct: 6, seed: 11, min: 5, max: 200, step: 5 };
+export const HEDGE_SLOW = [2, 6, 15] as const;
+export const hedgeRequest = (hedge_ms = HEDGE.hedge_ms, slow_pct = HEDGE.slow_pct, requests = HEDGE.requests, seed = HEDGE.seed) => ({
+  op: "hedge",
+  requests,
+  hedge_ms,
+  slow_pct,
+  seed,
+});
+/** Obligations (here leases, one per call) as the run's trace saw them resolved. */
+export interface ObligationCounts {
+  committed: number;
+  aborted: number;
+  leaked: number;
+}
+export interface HedgeRun {
+  requests: number;
+  hedge_ms: number;
+  slow_pct: number;
+  seed: number;
+  /** Milliseconds between one request's arrival and the next. */
+  arrival_ms: number;
+  /** Request i's latency is `latency_ns[i]`; the percentiles are nearest-rank. */
+  baseline: { latency_ns: number[]; p50: number; p95: number; p99: number; max: number; obligations: ObligationCounts; oracles_passed: boolean };
+  hedged: {
+    latency_ns: number[];
+    p50: number;
+    p95: number;
+    p99: number;
+    max: number;
+    /** Requests whose backup started. */
+    hedges: number;
+    backup_wins: number;
+    /** Hedges whose losing call was cancelled, aborted its lease and had its region closed before the request returned. */
+    losers_drained: number;
+    extra_load_pct: number;
+    obligations: ObligationCounts;
+  };
+  report: Report;
+  engine_ms: number;
+}
+
+/* ---------- A circuit breaker through an outage ---------- */
+/**
+ * Requests at `rps` for `duration_ms`, each a call to a downstream service under a 300 ms timeout (the call runs in a
+ * region of its own; on timeout it is cancelled and drained). Healthy, the service answers in 8–25 ms; during the
+ * outage it hangs. With `breaker`, each call goes through asupersync's CircuitBreaker: `threshold` failures in a row
+ * open it, after `cooldown_ms` one probe goes through (half-open), two good probes close it. `min`/`max`/`step` are
+ * the outage slider's, in ms.
+ */
+// Four seconds and a 250 ms cooldown: from the shortest outage the slider offers to the longest, the breaker
+// opens, and closes again once the service is back, inside the run.
+export const BREAKER = {
+  rps: 120,
+  duration_ms: 4000,
+  outage_start_ms: 800,
+  outage_ms: 1100,
+  threshold: 5,
+  cooldown_ms: 250,
+  seed: 21,
+  min: 400,
+  max: 2000,
+  step: 100,
+};
+export const breakerRequest = (
+  breaker = true,
+  outage_ms = BREAKER.outage_ms,
+  threshold = BREAKER.threshold,
+  cooldown_ms = BREAKER.cooldown_ms,
+  rps = BREAKER.rps,
+  seed = BREAKER.seed,
+) => ({
+  op: "breaker",
+  rps,
+  duration_ms: BREAKER.duration_ms,
+  outage_start_ms: BREAKER.outage_start_ms,
+  outage_ms,
+  threshold,
+  cooldown_ms,
+  breaker,
+  seed,
+});
+export type BreakerState = "closed" | "open" | "half_open";
+export interface BreakerRun {
+  /** The request's inputs, echoed. */
+  rps: number;
+  duration_ms: number;
+  outage_start_ms: number;
+  outage_ms: number;
+  threshold: number;
+  cooldown_ms: number;
+  breaker: boolean;
+  seed: number;
+  /**
+   * 50 ms buckets, column by column, from 0 to past the last call's end. Offered and rejected count where a call
+   * arrives; ok and failed where it ends. `in_flight` is the most calls open with the service at once in the
+   * bucket; `p95_ns` the p95 latency of the calls that ended in it (null if none did).
+   */
+  buckets: {
+    t_ns: number[];
+    offered: number[];
+    ok: number[];
+    failed: number[];
+    rejected: number[];
+    in_flight: number[];
+    p95_ns: (number | null)[];
+  };
+  /** The breaker's state changes, starting closed at 0; empty without a breaker. */
+  states: { t: number; state: BreakerState }[];
+  /** `time_waiting_on_failures_ns`: the time callers spent in calls that failed, summed. */
+  totals: { offered: number; ok: number; failed: number; rejected: number; time_waiting_on_failures_ns: number };
+  /** The service's connection leases: committed with an answer, aborted when a timeout cancelled the call. */
+  obligations: ObligationCounts;
+  timeout_ms: number;
+  report: Report;
+  engine_ms: number;
+}
+
+/* ---------- Actors: a supervised GenServer, its callers, a crash and a restart ---------- */
+/**
+ * A GenServer, `ledger`, holds a balance. It is the one child of a one-for-one supervisor (asupersync's managed
+ * supervisor) that restarts it 20 ms after it fails; each generation starts from a balance of 0. `clients` clients each
+ * make `calls` calls, `Deposit(n)` (replied with the new balance) or `Balance`, and now and then cast an `Audit(note)`,
+ * with 2–15 ms of seeded thinking before each; the ledger takes 1–4 ms per message. Every call's reply is an obligation
+ * the runtime tracks. On the `crash_at`-th call it handles (casts do not count; 0: never), across generations, the
+ * handler fails: it aborts that call's reply and cancels its own server, whose loop then aborts the calls still queued
+ * (their casts are dropped). Those callers get a call error; so does any call to the stopped server. Each failed call
+ * waits for the next generation and goes again. A monitor task watches each generation's server task and receives one
+ * DOWN when it ends. When every client is done, the application stops, the last started first: the monitor, then the
+ * supervisor with the ledger, each cancelled, drained and closed. A `crash_at` past the calls the ledger handles
+ * (more than `clients × calls`) means no crash.
+ */
+export const ACTORS = { clients: 4, calls: 5, crash_at: 7, seed: 5 };
+/** The page's client counts. */
+export const ACTOR_CLIENTS = [2, 4, 6] as const;
+/** The page's crash points: each is at most 2 × 5 calls, so it crashes (once) at every client count above. */
+export const ACTOR_CRASHES: [crash_at: number, label: string][] = [
+  [0, "Never"],
+  [3, "Early"],
+  [7, "Midway"],
+  [10, "Late"],
+];
+export const actorsRequest = (crash_at = ACTORS.crash_at, clients = ACTORS.clients, calls = ACTORS.calls, seed = ACTORS.seed) => ({
+  op: "actors",
+  clients,
+  calls,
+  crash_at,
+  seed,
+});
+export type ActorMessageKind = "call" | "cast" | "reply" | "error" | "down" | "restart" | "crash";
+/**
+ * One arrow of the sequence chart, from lane `from` at `sent` to lane `to` at `handled` (or `sent`, where that is null).
+ * A call's reply is a row of its own, `reply` from the ledger back to the caller; a call that failed gets an `error` row
+ * instead. Rows are in order of `sent`; within one instant, in the order things happened.
+ *
+ * - `call` (client → ledger): `handled` when the ledger took it from its mailbox (null: never; aborted unhandled, or
+ *   refused by a stopped server), `done` when the client had its answer; `ok` it was a reply. Label "deposit 7", "balance".
+ * - `cast` (client → ledger): `handled` as for a call, `done` when the ledger had filed it; `ok` it was handled (a cast
+ *   to a ledger that is down is lost). Label "audit: <note>".
+ * - `reply` (ledger → client): `sent` when the ledger replied (its reply obligation committed), `handled` when the
+ *   client had it. Label "balance 42".
+ * - `error` (ledger → client): `sent` when the reply was given up (the obligation aborted: "error: ledger crashed" for
+ *   the call the handler failed on, "error: aborted in drain" for one still queued) or, for "error: server stopped", when
+ *   the call was refused; `handled` when the client had the error.
+ * - `crash` (ledger → ledger): `sent` when the handler failed, `done` when that generation ended. Label "crash: <call>".
+ * - `down` (ledger → monitor): `sent` when the server's task ended (from the runtime's trace), `handled` when the
+ *   monitor had the DOWN. Label "DOWN: cancelled (user: ledger crashed)".
+ * - `restart` (ledger → ledger): `sent` when the failed generation ended, `handled` when the supervisor started the
+ *   next (after its backoff), `done` when that one's server was up. Label "restart: generation 2".
+ */
+export interface ActorMessage {
+  kind: ActorMessageKind;
+  /** Indexes into `ActorsRun.lanes`. */
+  from: number;
+  to: number;
+  sent: number;
+  handled: number | null;
+  done: number | null;
+  label: string;
+  ok: boolean;
+  /** The ledger generation it concerns (for a restart, the new one). */
+  gen: number;
+}
+/** One generation of the ledger, as its supervised child saw it: started, server up (init done), ended. */
+export interface ActorGeneration {
+  gen: number;
+  start: number;
+  up: number | null;
+  end: number;
+  /** The child's outcome: "err" it crashed (the supervisor restarts it), "cancelled" stopped at shutdown. */
+  outcome: "ok" | "err" | "cancelled" | "panicked";
+  /** The server's task, as the runtime names it. */
+  task: string | null;
+  /** The server's balance when it stopped. */
+  balance: number | null;
+}
+/** A call's reply obligation, from the runtime's trace: reserved by the caller as it calls, resolved by the ledger. */
+export interface ActorObligation {
+  /** Index into `ActorsRun.messages`: the call it belongs to. */
+  call: number;
+  reserved: number;
+  resolved: number | null;
+  state: "committed" | "aborted" | "leaked" | "reserved";
+}
+export interface ActorsRun {
+  /** The request's inputs, echoed, and the supervisor's restart backoff. */
+  clients: number;
+  calls: number;
+  crash_at: number;
+  seed: number;
+  backoff_ms: number;
+  /** "ledger", "client-1" … "client-N", "monitor": the chart's lanes, in display order. */
+  lanes: string[];
+  messages: ActorMessage[];
+  generations: ActorGeneration[];
+  obligations: ActorObligation[];
+  /**
+   * `calls` counts every call made, retries included; `calls_ok` + `calls_failed` = `calls`, and `calls_ok` is always
+   * `clients × calls`. `restarts` is the supervisor's own count; `downs` the DOWNs the monitor received.
+   * `committed`, `aborted` and `leaked` count the reply obligations (calls refused by a stopped server have none).
+   */
+  totals: {
+    calls: number;
+    calls_ok: number;
+    calls_failed: number;
+    retries: number;
+    casts: number;
+    replies: number;
+    restarts: number;
+    downs: number;
+    committed: number;
+    aborted: number;
+    leaked: number;
+  };
+  report: Report;
+  events_count: number;
   engine_ms: number;
 }

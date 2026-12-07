@@ -88,10 +88,9 @@ ${codebox({ label: "examples/deterministic_test.rs", source: example("determinis
     "good-to-know",
     "Good to know",
     `<ul>
-<li><strong>Pre-1.0.</strong> ${copy("Public items may change between minor versions; the CHANGELOG lists each behavior change. The author's own projects run on it in production.")}</li>
-<li><strong>Costs per task.</strong> ${copy("Spawning and channel round trips are several times slower than tokio's; see [what it costs](/#cost).")}</li>
-<li><strong>tokio crates.</strong> ${copy("`asupersync-tokio-compat` adapts hyper, tower and tokio-io traits. Crates that need tokio's runtime itself (reqwest, axum, tonic) stay behind a separately managed boundary.")}</li>
-<li><strong>In the browser.</strong> ${copy("The Browser Edition packages are a release candidate and not yet on npm. The figures on this site run the lab runtime compiled to WebAssembly, which is a different thing.")}</li>
+<li><strong>In production.</strong> ${copy("The author's own projects run on it, and the CHANGELOG records every behavior change, release by release.")}</li>
+<li><strong>Keep your tokio crates.</strong> ${copy("`asupersync-tokio-compat` adapts hyper, tower and tokio-io traits, so the libraries you rely on come along.")}</li>
+<li><strong>Error codes with runbooks.</strong> ${copy(`Each of the ${facts.errorCodes} stable \`ASUP-E…\` codes has a page that says what went wrong and what to do.`)}</li>
 <li><strong>License.</strong> ${copy("MIT, with an OpenAI/Anthropic rider: see [LICENSE](" + repo + "/blob/main/LICENSE).")}</li>
 </ul>
 <p class="note">${copy(`The [repository](${repo}) has the rest: the design documents, ${facts.examples} examples, the error-code runbooks and the benchmark harness.`)}</p>`,

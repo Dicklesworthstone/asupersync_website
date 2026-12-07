@@ -7,9 +7,12 @@ const figures: Record<string, () => Promise<Figure>> = {
   budget: () => import("../figures/budget"),
   close: () => import("../figures/close"),
   race: () => import("../figures/race"),
+  hedge: () => import("../figures/hedge"),
+  breaker: () => import("../figures/breaker"),
   leak: () => import("../figures/leak"),
   explore: () => import("../figures/explore"),
   seeds: () => import("../figures/seeds"),
+  actors: () => import("../figures/actors"),
   supervise: () => import("../figures/supervise"),
   raptorq: () => import("../figures/raptorq"),
 };

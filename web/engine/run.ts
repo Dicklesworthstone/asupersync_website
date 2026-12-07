@@ -11,13 +11,20 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  ACTORS,
+  HEDGE,
+  STORM,
+  actorsRequest,
+  breakerRequest,
   budgetRequest,
   exploreRequest,
+  hedgeRequest,
   heroRequest,
   leakRequest,
   raceRequest,
   raptorqRequest,
   seedsRequest,
+  stormRequest,
   superviseRequest,
 } from "../src/scenes";
 import { runWasi } from "../src/wasi";
@@ -48,6 +55,16 @@ export const defaults: Record<string, { op: string; [k: string]: unknown }> = {
   "supervise-limit": superviseRequest(5),
   raptorq: raptorqRequest(),
   "raptorq-short": raptorqRequest(undefined, 4),
+  storm: stormRequest(),
+  "storm-none": stormRequest(STORM.requests, "none"),
+  "storm-256": stormRequest(256),
+  hedge: hedgeRequest(),
+  "hedge-slow": hedgeRequest(HEDGE.hedge_ms, 15),
+  breaker: breakerRequest(true),
+  "breaker-off": breakerRequest(false),
+  actors: actorsRequest(),
+  "actors-none": actorsRequest(0),
+  "actors-6x12": actorsRequest(ACTORS.crash_at, 6, 12),
 };
 
 /** The engine's only wall-clock fields; every other field must repeat exactly. */

@@ -218,8 +218,7 @@ export const cancelKindDocs = (() => {
 })();
 export const obligationKinds = variants("src/record/obligation.rs", "ObligationKind");
 
-/* ---------- Measured against tokio (README) ---------- */
-export interface BenchRow { what: string; ours: string; theirs: string; ratio: string }
+/* ---------- Tables in the release's README ---------- */
 function tableAfter(text: string, from: number): { rows: string[][]; end: number } {
   const start = text.indexOf("\n|", from);
   const lines: string[] = [];
@@ -235,22 +234,8 @@ function tableAfter(text: string, from: number): { rows: string[][]; end: number
   const rows = lines.slice(2).map((l) => l.split(/(?<!\\)\|/).slice(1, -1).map((c) => c.trim()));
   return { rows, end: at };
 }
-// The tables come from the release's README too, so the measurements and the map describe what shipped.
+// The tables come from the release's README, so the map describes what shipped.
 const readme = releaseReadme;
-const benchAt = readme.indexOf("### Measured against tokio");
-if (benchAt < 0) throw Error("facts: README.md has no \"Measured against tokio\" section");
-const benchIntro = readme.slice(benchAt, readme.indexOf("\n|", benchAt));
-const micro = tableAfter(readme, benchAt);
-const server = tableAfter(readme, micro.end);
-const toRow = (r: string[]): BenchRow => ({ what: r[0]!.replaceAll("`", ""), ours: r[1]!, theirs: r[2]!, ratio: r[3]! });
-export const bench = {
-  date: one(benchIntro, /date was (\d{4}-\d\d-\d\d)/, "the benchmark date"),
-  commit: one(benchIntro, /commit `([0-9a-f]+)`/, "the benchmark commit"),
-  micro: micro.rows.map(toRow),
-  server: server.rows.map(toRow),
-};
-if (bench.micro.length < 6 || bench.server.length < 3 || bench.micro.some((r) => !r.ratio.endsWith("×")))
-  throw Error("facts: README.md's tokio tables changed shape");
 
 /** The rows of the first table after `heading` in the release's README. */
 export function releaseTable(heading: string): string[][] {
@@ -261,11 +246,20 @@ export function releaseTable(heading: string): string[][] {
 
 /* ---------- The ecosystem map (README) ---------- */
 const mapAt = readme.indexOf("## Tokio Ecosystem Coverage Map");
-export const coverage = tableAfter(readme, mapAt).rows.map((r) => ({
-  area: r[0]!.replace(/\s*\(.*$/, ""),
-  tokio: r[1]!.replaceAll("`", ""),
-  status: r[3]!,
-  // The leading word: some cells go on to qualify it at length ("Active transport/QPACK surfaces plus …").
-  maturity: r[4]!.match(/^(Mature|Active|Early|N\/A)/)?.[1] ?? r[4]!.replace(/\s*\(.*$/, "").replace(/;.*$/, "").replaceAll("*", ""),
-}));
-floor(coverage.length, "rows in the ecosystem map", 20);
+if (mapAt < 0) throw Error("facts: README.md has no \"Tokio Ecosystem Coverage Map\"");
+/**
+ * Each area of the tokio ecosystem the release covers in the box (its parity status starts "Built-in" or
+ * "Feature-gated"), with the crates people use for it and the first module of asupersync's answer.
+ */
+export const coverage = tableAfter(readme, mapAt)
+  .rows.filter((r) => /^(Built-in|Feature-gated)/.test(r[3]!))
+  .map((r) => ({
+    area: r[0]!.replace(/\s*\(.*$/, ""),
+    // `tokio::sync::{mpsc, oneshot}`, `hyper`, `h2`: the crates in the cell's code spans. A cell with none
+    // ("usually ad hoc on Tokio") has its words in `instead`.
+    tokio: [...r[1]!.matchAll(/`([^`]+)`/g)].map((m) => m[1]!).filter(Boolean),
+    instead: r[1]!.includes("`") ? "" : r[1]!,
+    surface: r[2]!.match(/`([^`]+)`/)?.[1] ?? r[2]!,
+    gated: r[3]!.startsWith("Feature-gated"),
+  }));
+floor(coverage.length, "areas the ecosystem map has built in", 16);

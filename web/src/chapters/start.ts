@@ -10,8 +10,7 @@ const chapter: Chapter = {
   short: "Start",
   colour: "#6cc8f7",
   title: "From cargo add to *quiescence*.",
-  thesis:
-    "Asupersync builds on stable Rust 1.95 with edition 2024. The on-ramp starts with `#[main]` and ends with a lab test that catches a leaked permit; each step is a complete program in the repository's `examples/`.",
+  thesis: "Stable Rust, one line in Cargo.toml, and a four-step on-ramp from `#[main]` to a lab test that catches a leaked permit.",
   sections: [
     ["install", "Install"],
     ["first", "A first program"],
@@ -44,7 +43,7 @@ function install() {
     id: "install",
     eyebrow: "Install",
     title: "One line in *Cargo.toml*.",
-    kicker: `Version ${facts.version} is on crates.io, released ${facts.release.date}. The default features give you the runtime, the macros, the lab and the service protocols; TLS, the databases, QUIC and HTTP/3 are features you turn on.`,
+    kicker: `Version ${facts.version}, on crates.io since ${facts.release.date}. The runtime, the macros, the lab and the service protocols come by default; TLS, databases, QUIC and HTTP/3 are a feature flag away.`,
     layout: "split",
     body: `${codebox({ label: "Cargo.toml", source: toml, lang: "toml" })}${codebox({ label: "or, from a shell", source: "cargo add asupersync", lang: "toml" })}`,
   });
@@ -57,8 +56,7 @@ function first() {
     id: "first",
     eyebrow: "A first program",
     title: "Fan out, *join everything*.",
-    kicker:
-      "Level 2 of the on-ramp: a scope with a poll budget, three tasks spawned into it through a `JoinSet`, and a join that returns only when all three are done. Nothing here can outlive `main`.",
+    kicker: "A scope with a poll budget, three tasks in a `JoinSet`, and a join that returns only when all three are done. Nothing here can outlive `main`.",
     body: figure({
       name: "first",
       todo: "examples/onramp_level2.rs, as released",
@@ -74,7 +72,7 @@ function fromTokio() {
     id: "from-tokio",
     eyebrow: "Coming from tokio",
     title: "The concepts *map*.",
-    kicker: "The APIs differ on purpose: asupersync trades implicit convenience for explicit cancel-correctness. The ideas carry over one for one.",
+    kicker: "Everything you reach for in tokio has a counterpart, and each one adds the guarantee tokio leaves to you.",
     body: `${figure({
       name: "tokio-map",
       todo: "Six primitives you use daily, and their counterparts",

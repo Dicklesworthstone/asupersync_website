@@ -10,21 +10,32 @@ import { guide, missing } from "./guide";
 import { home, homeNav } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import {
+  ACTOR_CLIENTS,
+  ACTOR_CRASHES,
+  FOUNTAIN,
+  actorsRequest,
+  breakerRequest,
   budgetRequest,
   exploreRequest,
+  hedgeRequest,
   heroRequest,
   leakRequest,
   raceRequest,
   raptorqRequest,
   seedsRequest,
+  stormRequest,
   superviseRequest,
+  type ActorsRun,
+  type BreakerRun,
   type BudgetRun,
   type ExploreRun,
+  type HedgeRun,
   type HeroRun,
   type LeakRun,
   type RaceRun,
   type RaptorqRun,
   type SeedsRun,
+  type StormRun,
   type SuperviseRun,
 } from "./scenes";
 import { engineStamp, recordedEngineStamp } from "./stamp";
@@ -77,6 +88,7 @@ async function engine<T>(req: { op: string; [k: string]: unknown }): Promise<T> 
   return res as T;
 }
 const t0 = performance.now();
+const storm = await engine<StormRun>(stormRequest());
 const hero = await engine<HeroRun>(heroRequest());
 const race = await engine<RaceRun>(raceRequest());
 const leak = { correct: await engine<LeakRun>(leakRequest("correct")), leaky: await engine<LeakRun>(leakRequest("leaky")) };
@@ -91,18 +103,43 @@ const supervise = {
     ([1, 2, 5] as const).flatMap((n) => (["one_for_one", "one_for_all"] as const).map((policy) => engine<SuperviseRun>(superviseRequest(n, policy)))),
   ),
 };
-const raptorq = await engine<RaptorqRun>(raptorqRequest());
+const actorsRun = await engine<ActorsRun>(actorsRequest());
+// Every run the GenServer figure's controls can ask for, so its status line keeps room for the longest.
+const actorsRoom = await Promise.all(ACTOR_CLIENTS.flatMap((n) => ACTOR_CRASHES.map(([crash]) => engine<ActorsRun>(actorsRequest(crash, n)))));
+const hedge = await engine<HedgeRun>(hedgeRequest());
+const breaker = { off: await engine<BreakerRun>(breakerRequest(false)), on: await engine<BreakerRun>(breakerRequest(true)) };
+// The RaptorQ figure sends a picture: its bytes are the payload, the same file the page fetches.
+const picture = readFileSync(join(root, "static/fountain.rgb"));
+if (picture.length !== FOUNTAIN.width * FOUNTAIN.height * 3) throw Error(`static/fountain.rgb is ${picture.length} bytes, not ${FOUNTAIN.width} × ${FOUNTAIN.height} × 3`);
+const lossDrop = Math.round(((picture.length / FOUNTAIN.symbol + FOUNTAIN.repair) * FOUNTAIN.loss) / 100);
+const raptorq = await engine<RaptorqRun>(raptorqRequest(lossDrop, FOUNTAIN.repair, FOUNTAIN.seed, picture.toString("base64"), FOUNTAIN.symbol));
 console.log(`Engine ran ${requests} requests in ${(performance.now() - t0).toFixed(0)} ms.`);
 
 // The page's claims about the recorded runs, checked: a figure that says "all oracles passed" or "the lab
 // caught it" stops the build if the run says otherwise.
+if (!storm.report.oracles_passed) throw Error(`storm: an oracle failed: ${storm.report.oracles.filter((o) => !o.passed).map((o) => o.name).join(", ")}`);
+if (storm.totals.leaked !== 0 || storm.obligations.some((o) => o.state === "leaked")) throw Error("storm: an obligation leaked");
+if (storm.server.cancel_requested === null || !storm.requests.some((q) => q.accepted && q.cancel_requested !== null))
+  throw Error("storm: the recorded cancel found no request in flight; the hero would show nothing draining");
 if (!hero.report.oracles_passed) throw Error(`hero: an oracle failed: ${hero.report.oracles.filter((o) => !o.passed).map((o) => o.name).join(", ")}`);
 if (!hero.obligations.every((o) => o.state !== "leaked")) throw Error("hero: an obligation leaked");
 if (!leak.correct.report.oracles_passed) throw Error("leak: the correct variant failed an oracle");
 if (leak.leaky.report.oracles.find((o) => o.name === "obligation_leak")?.passed !== false) throw Error("leak: the leaky variant wasn't caught by obligation_leak");
 if (!explore.bug.failing || explore.fixed.failing) throw Error(`explore: expected the bug to fail and the fix to pass (${explore.bug.failing}, ${explore.fixed.failing})`);
 if (explore.fixed.search !== "SearchExhausted") throw Error(`explore: the fix's search ended ${explore.fixed.search}, not SearchExhausted`);
-if (!raptorq.recovered) throw Error("raptorq: the recorded decode failed");
+if (!raptorq.recovered || raptorq.decoded !== picture.toString("base64")) throw Error("raptorq: the recorded decode failed, or returned other bytes than the picture's");
+// The page draws the rebuilt picture from the file itself, on the strength of this check; it needn't carry the bytes twice.
+delete raptorq.decoded;
+for (const r of [actorsRun, ...actorsRoom]) {
+  if (!r.report.oracles_passed || r.totals.leaked !== 0) throw Error("actors: an oracle failed or a reply obligation leaked");
+}
+if (actorsRun.totals.restarts !== 1 || actorsRun.totals.downs !== 1) throw Error(`actors: the recorded run should crash once (${actorsRun.totals.restarts} restarts, ${actorsRun.totals.downs} DOWN)`);
+if (hedge.hedged.p99 >= hedge.baseline.p99) throw Error(`hedge: hedging didn't cut p99 (${hedge.baseline.p99} → ${hedge.hedged.p99})`);
+if (!hedge.report.oracles_passed || !hedge.baseline.oracles_passed || hedge.hedged.obligations.leaked + hedge.baseline.obligations.leaked !== 0)
+  throw Error("hedge: an oracle failed or a lease leaked");
+for (const r of [breaker.off, breaker.on]) if (!r.report.oracles_passed || r.obligations.leaked !== 0) throw Error("breaker: an oracle failed or a connection lease leaked");
+if (!breaker.on.states.some((s) => s.state === "open") || breaker.on.states.at(-1)?.state !== "closed") throw Error("breaker: the breaker didn't open during the outage and close after it");
+if (breaker.on.totals.time_waiting_on_failures_ns >= breaker.off.totals.time_waiting_on_failures_ns) throw Error("breaker: the breaker didn't cut the time spent waiting on failures");
 
 /* ---------- Scripts ---------- */
 const bundle = await Bun.build({
@@ -123,7 +160,7 @@ for (const file of bundle.outputs) {
 const config = {
   wasm: hashed("asup-web", "wasm", wasm),
   worker: entries.worker,
-  hero: hashed("hero", "json", JSON.stringify(hero)),
+  hero: hashed("storm", "json", JSON.stringify(storm)),
 };
 
 /* ---------- Files, before the pages that point at them ---------- */
@@ -152,9 +189,9 @@ emit("_headers", "# Caching is set in worker.js.\n");
 
 /* ---------- Pages ---------- */
 const SHARE_ALT = {
-  home: "Asupersync: async Rust that finishes what it starts. A server region with two request regions, their tasks and obligations, cancelled and closed, with the run's trace hash beside the headline.",
-  start: "Asupersync, Get started: from cargo add to quiescence. Cargo.toml and the second step of the on-ramp, a JoinSet that joins everything it spawned.",
-  atp: "ATP on asupersync: file transfer over RaptorQ fountain codes. A grid of source and repair symbols with some lost, and the file recovered.",
+  home: "Asupersync: async Rust that finishes what it starts. A server's region full of request regions, cancelled mid-flight: each one draining, finalizing and closing, with nothing leaked.",
+  start: "Asupersync, Get started: from cargo add to quiescence. Cargo.toml, the second step of the on-ramp (a JoinSet that joins everything it spawned), and the on-ramp's four steps.",
+  atp: "ATP on asupersync: lose packets, keep every byte. A picture sent through RaptorQ: as it arrived, with the bands its lost symbols carried missing, and as the decoder rebuilt it, byte for byte.",
 };
 const share = (name: keyof typeof SHARE_ALT): Shell["share"] => {
   const at = (kind: "og" | "x") => {
@@ -175,12 +212,13 @@ page({
   body: home({
     engineBytes: wasm.length,
     engineRelease,
-    hero,
+    hero: storm,
     regions: { budget },
-    cancel: { run: hero, race },
+    cancel: { run: hero, race, hedge },
     obligations: { leak },
     lab: { explore, seeds },
-    stack: { supervise },
+    actors: { actors: actorsRun, actorsRoom, supervise },
+    stack: { breaker, raptorq, payloadUrl: asset("/fountain.rgb"), engineRelease },
   }),
   nav: homeNav,
   head: homeHead,
@@ -198,13 +236,13 @@ page({
   path: "/atp/",
   share: share("atp"),
   title: "ATP: file transfer over RaptorQ",
-  description: "ATP moves files over TCP, QUIC or RaptorQ-over-UDP with verified commits and transfers that resume after a crash. A fountain code decoding in your browser, and the measurements against rsync, wins and losses.",
-  body: atp({ raptorq, engineBytes: wasm.length, engineRelease }),
+  description: "ATP moves files over TCP, QUIC or RaptorQ-over-UDP with verified commits and transfers that resume after a crash. Lose packets and watch a fountain code rebuild a picture in your browser, then see where ATP beats rsync.",
+  body: atp({ raptorq, payloadUrl: asset("/fountain.rgb"), engineBytes: wasm.length, engineRelease }),
   head: homeHead,
   solid: true,
 });
 emit("404.html", shell({ path: "/404/", share: share("home"), title: "Page not found", body: missing, head: js, solid: true, missing: true, version: asset }));
 
 console.log(
-  `Built from asupersync ${facts.release.tag} and ${facts.head}: ${facts.fmt(facts.tests)} tests, ${facts.oracles.all.length} oracles, engine ${(wasm.length / 1e6).toFixed(1)} MB, hero trace ${hero.report.event_hash}.`,
+  `Built from asupersync ${facts.release.tag} and ${facts.head}: ${facts.fmt(facts.tests)} tests, ${facts.oracles.all.length} oracles, engine ${(wasm.length / 1e6).toFixed(1)} MB, hero trace ${storm.report.event_hash}.`,
 );

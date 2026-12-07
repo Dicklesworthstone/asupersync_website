@@ -13,20 +13,25 @@
 //! {"op":"leak"}       a cancel path that forgets an obligation, caught by the oracles, and the fix
 //! {"op":"budget"}     nested deadlines and poll quotas: the tighter one wins
 //! {"op":"supervise"}  a managed supervisor restarting a failing child with backoff
-//! {"op":"raptorq"}    encode, drop symbols, decode
+//! {"op":"raptorq"}    encode, drop symbols, decode (a seeded payload, or the page's own bytes)
+//! {"op":"storm"}      a busy server, one region per request, cancelled mid-storm
+//! {"op":"hedge"}      the same requests unhedged and hedged: tail latency, losers drained
+//! {"op":"breaker"}    a circuit breaker in front of a service through an outage
+//! {"op":"actors"}     a supervised GenServer and its callers: a crash, a DOWN, a restart
 //! ```
 //!
 //! Every mechanism is asupersync's own; this file arranges workloads and serializes what the runtime
 //! reports. Times in responses are integer nanoseconds of virtual time since the run started (`t`,
-//! `*_ns`, ...). Keys ending in `_ms` are milliseconds: the request's own inputs, echoed (virtual
-//! time), and `engine_ms`, `explore_ms`, `replay_ms`, `sweep_ms`, `encode_ms` and `decode_ms`, the
-//! only wall-clock values; everything else is the same on every run of the same request.
+//! `*_ns`, ...). Keys ending in `_ms` are milliseconds: the request's own inputs and the engine's
+//! fixed settings, echoed (virtual time), and `engine_ms`, `explore_ms`, `replay_ms`, `sweep_ms`,
+//! `encode_ms` and `decode_ms`, the only wall-clock values; everything else is the same on every run
+//! of the same request.
 //!
 //! Every input is checked. A missing field takes its default; anything else outside its stated range
-//! is refused with `{"error": "..."}`, except the hero's `cancel_ms`, which is clamped and echoed as
-//! run, so a response always describes the run that was made. The ranges also bound each run's time
-//! and memory. A panic aborts the module
-//! (wasm32-wasip1 has no unwinding), so nothing here relies on catching one.
+//! is refused with `{"error": "..."}`, except the hero's and the storm's `cancel_ms`, which are
+//! clamped and echoed as run, so a response always describes the run that was made. The ranges also
+//! bound each run's time and memory. A panic aborts the module (wasm32-wasip1 has no unwinding), so
+//! nothing here relies on catching one.
 //!
 //! The page shows some of this code verbatim: the lines between `// site:begin <name>` and
 //! `// site:end`, without those between `// site:skip` and `// site:resume`.
@@ -38,13 +43,20 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::ops::RangeInclusive;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use asupersync::channel::{mpsc, oneshot};
-use asupersync::cx::{ChildRegion, ChildRegionSpec, Cx, RaceFactory, Scope, ScopedRaceAllStop};
+use asupersync::channel::{mpsc, oneshot, watch};
+use asupersync::combinator::{
+    CircuitBreaker, CircuitBreakerMetrics, CircuitBreakerPolicy, State as BreakerState, commit_section,
+};
+use asupersync::cx::{
+    ChildRegion, ChildRegionSpec, Cx, RaceFactory, Scope, ScopedHedgeBranch, ScopedHedgeStop, ScopedHedgeTask,
+    ScopedRaceAllStop, ScopedTimeoutStop, ScopedTimeoutTask,
+};
+use asupersync::gen_server::{self, CallError, GenServer, GenServerRef, SystemMsg};
 use asupersync::lab::runtime::{
     ForcedSchedule, ForcedScheduleDecodeLimits, ForcedScheduleLimits, ForcedScheduleReport,
 };
@@ -52,6 +64,7 @@ use asupersync::lab::{
     ExactScheduleExplorer, ExactScheduleLimits, ExplorerConfig, LabConfig, LabRunReport,
     LabRuntime, ScheduleExplorer,
 };
+use asupersync::monitor::DownReason;
 use asupersync::raptorq::decoder::{InactivationDecoder, ReceivedSymbol};
 use asupersync::raptorq::systematic::SystematicEncoder;
 use asupersync::record::{ObligationAbortReason, ObligationKind};
@@ -63,10 +76,11 @@ use asupersync::supervision::{
     RestartPolicy, SupervisionConfig, SupervisorBuilder,
 };
 use asupersync::sync::{Mutex, OwnedMutexGuard};
-use asupersync::time::{SleepError, sleep_cx};
+use asupersync::time::{SleepError, sleep_cx, sleep_until_cx};
 use asupersync::trace::{TraceData, TraceEvent};
 use asupersync::types::policy::FailFast;
-use asupersync::types::{Budget, CancelReason, ObligationId, Outcome, RegionId, TaskId, Time};
+use asupersync::types::{Budget, CancelKind, CancelReason, ObligationId, Outcome, RegionId, TaskId, Time};
+use asupersync::util::DetRng;
 use serde_json::{Value, json};
 
 /// Any engine error, as the message the page shows.
@@ -113,6 +127,10 @@ fn run(request: &Value) -> Out {
         "budget" => budget(request),
         "supervise" => supervise(request),
         "raptorq" => raptorq(request),
+        "storm" => storm(request),
+        "hedge" => hedge(request),
+        "breaker" => breaker(request),
+        "actors" => actors(request),
         other => Err(Fail(format!("unknown op {other:?}"))),
     }
 }
@@ -191,6 +209,19 @@ const TRACE_CAPACITY: usize = 1 << 16;
 /// A lab configuration for the timed scenarios: virtual time jumps to the next timer when idle.
 fn timed(seed: u64) -> LabConfig {
     LabConfig::new(seed).with_auto_advance().trace_capacity(TRACE_CAPACITY)
+}
+
+/// A lab configuration for the crowded scenarios (storm, hedge, breaker): hundreds to thousands of
+/// tasks at once, and a trace buffer of `capacity` events (it grows only as needed).
+///
+/// The lab's futurelock detector is off here. It flags a task that holds an obligation and has not
+/// been polled for 10 000 scheduler steps, and no run in these ranges does that (with it on, the
+/// largest storm, hedge and breaker all pass). But once a run has taken 10 000 steps, as the larger
+/// hedges and breakers do, it walks every pending obligation on every step, which triples the
+/// largest hedge's time. A task that truly never finished would still be caught: every run here must
+/// end quiescent, with every oracle passing and every obligation resolved.
+fn crowded(seed: u64, capacity: usize) -> LabConfig {
+    LabConfig::new(seed).with_auto_advance().trace_capacity(capacity).futurelock_max_idle_steps(0)
 }
 
 /// Virtual time starts here instead of at zero, and every response reports times relative to it.
@@ -448,6 +479,32 @@ where
     finish(lab, handle, Mode::Plain)
 }
 
+/// More turns than any run here takes (a turn is one virtual instant, or one step within one).
+const MAX_DRIVE_TURNS: usize = 1 << 22;
+
+/// Run `lab` until it is quiescent, as `run_until_quiescent` does with auto-advance, but call
+/// `between` each time the runtime has done everything it can at the current virtual instant,
+/// before time moves on: the harness's turn to act on what the program did in that instant (for
+/// the storm, to give each region the program just opened its finalizer). The runtime's own steps
+/// do the work: `run_until_idle`, then, when nothing can run before the next timer,
+/// `advance_time_to` it, and one `step_for_test` (the public form of the step
+/// `run_until_quiescent` takes), which fires what is due.
+fn drive(lab: &mut LabRuntime, mut between: impl FnMut(&mut LabRuntime)) -> Result<(), Fail> {
+    for _ in 0..MAX_DRIVE_TURNS {
+        lab.run_until_idle();
+        between(lab);
+        if lab.is_quiescent() {
+            return Ok(());
+        }
+        let idle = lab.scheduler.lock().is_empty() && !lab.state.has_pending_obligation_posts();
+        if idle && let Some(next) = lab.next_timer_deadline() {
+            lab.advance_time_to(next);
+        }
+        lab.step_for_test();
+    }
+    Err(Fail("the run did not settle".into()))
+}
+
 /// The root task's value, or an error naming the scenario.
 fn output<T, E: Display>(op: &str, output: Option<Result<T, E>>) -> Result<T, Fail> {
     match output {
@@ -590,14 +647,13 @@ struct Tables {
     obligations: Vec<(String, ObligationRow)>,
 }
 
-fn row<'a, R: Default>(rows: &'a mut Vec<(String, R)>, id: String) -> &'a mut R {
-    let i = match rows.iter().position(|(k, _)| *k == id) {
-        Some(i) => i,
-        None => {
-            rows.push((id, R::default()));
-            rows.len() - 1
-        }
-    };
+/// The row for `id`, added at the end if it is new; `index` finds rows by id (a storm's trace has
+/// thousands of tasks).
+fn row<'a, R: Default>(rows: &'a mut Vec<(String, R)>, index: &mut BTreeMap<String, usize>, id: String) -> &'a mut R {
+    let i = *index.entry(id).or_insert_with_key(|id| {
+        rows.push((id.clone(), R::default()));
+        rows.len() - 1
+    });
     &mut rows[i].1
 }
 
@@ -609,34 +665,35 @@ const OWNED_REGION_CLOSE: &str = "owned child region body finished";
 
 fn tables(events: &[TraceEvent]) -> Tables {
     let mut t = Tables { regions: Vec::new(), tasks: Vec::new(), obligations: Vec::new() };
+    let (mut regions, mut tasks, mut obligations) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for e in events {
         let at = Some(rel(e.time));
         match (e.kind.to_string().as_str(), &e.data) {
             ("region_created", TraceData::Region { region, parent }) => {
-                let r = row(&mut t.regions, rid(*region));
+                let r = row(&mut t.regions, &mut regions, rid(*region));
                 r.parent = parent.map(rid);
                 r.opened = r.opened.or(at);
             }
             ("region_cancelled", TraceData::RegionCancel { region, reason }) => {
-                let r = row(&mut t.regions, rid(*region));
+                let r = row(&mut t.regions, &mut regions, rid(*region));
                 if reason.message.as_deref() != Some(OWNED_REGION_CLOSE) {
                     r.cancel_requested = r.cancel_requested.or(at);
                 }
             }
             ("region_close_begin", TraceData::Region { region, .. }) => {
-                let r = row(&mut t.regions, rid(*region));
+                let r = row(&mut t.regions, &mut regions, rid(*region));
                 r.close_begin = r.close_begin.or(at);
             }
             ("region_close_complete", TraceData::Region { region, .. }) => {
-                row(&mut t.regions, rid(*region)).closed = at;
+                row(&mut t.regions, &mut regions, rid(*region)).closed = at;
             }
             ("spawn", TraceData::Task { task, region }) => {
-                let r = row(&mut t.tasks, tid(*task));
+                let r = row(&mut t.tasks, &mut tasks, tid(*task));
                 r.region = rid(*region);
                 r.spawned = r.spawned.or(at);
             }
             ("cancel_request", TraceData::Cancel { task, region, reason }) => {
-                let r = row(&mut t.tasks, tid(*task));
+                let r = row(&mut t.tasks, &mut tasks, tid(*task));
                 if r.cancel_requested.is_none() {
                     r.cancel_requested = at;
                     r.cancel_kind = Some(debug_kind(reason));
@@ -646,14 +703,14 @@ fn tables(events: &[TraceEvent]) -> Tables {
                 }
             }
             ("complete", TraceData::Task { task, region }) => {
-                let r = row(&mut t.tasks, tid(*task));
+                let r = row(&mut t.tasks, &mut tasks, tid(*task));
                 r.completed = at;
                 if r.region.is_empty() {
                     r.region = rid(*region);
                 }
             }
             (kind, TraceData::Obligation { obligation, task, kind: ok, abort_reason, .. }) => {
-                let r = row(&mut t.obligations, oid(*obligation));
+                let r = row(&mut t.obligations, &mut obligations, oid(*obligation));
                 r.kind = ok.as_str().to_string();
                 r.task = tid(*task);
                 match kind {
@@ -1787,6 +1844,1638 @@ fn supervise(request: &Value) -> Out {
     }))
 }
 
+/* ========== storm: a busy server, cancelled mid-storm ========== */
+
+/// Requests arrive across this window (virtual ms).
+const STORM_WINDOW_MS: u64 = 320;
+const MAX_STORM_REQUESTS: u64 = 400;
+/// How many polls a cancelled task's cleanup may run with the cancel masked (`commit_section`). A
+/// timed cleanup takes two: one to start its timer, one when the timer fires.
+const CLEANUP_POLLS: u32 = 4;
+/// Room for the trace of the largest storm (400 requests, none cancelled: 13 144 events); the buffer
+/// grows only as needed. A run that outgrew it would fail rather than report a partial trace.
+const STORM_TRACE_CAPACITY: usize = 1 << 16;
+/// The server region's finalizer, "close the listener socket" (virtual ms).
+const SERVER_FINALIZE_MS: u64 = 4;
+
+/// What one of a request's tasks does: its work, and, should it be cancelled, its cleanup.
+#[derive(Clone, Copy)]
+struct Work {
+    ms: u64,
+    cleanup_ms: u64,
+}
+
+/// One request of the storm, drawn from the seed. `arrival` is nanoseconds since the run started
+/// and always odd, while a cancel falls on a whole millisecond, so no request arrives in the very
+/// instant of a cancel: each accepted request's region has its finalizer before anything can close
+/// it. Work is whole milliseconds, so no task's natural end shares an instant with a cancel either.
+#[derive(Clone, Copy)]
+struct StormRequest {
+    index: usize,
+    arrival: u64,
+    handler: Work,
+    db: Work,
+    upload: Option<Work>,
+    finalize_ms: u64,
+}
+
+/// A whole number from `lo` to `hi`.
+fn uniform(rng: &mut DetRng, lo: u64, hi: u64) -> u64 {
+    lo + rng.next_u64() % (hi - lo + 1)
+}
+
+/// From `lo` to `hi`, short values likelier: the smaller of two draws.
+fn skewed(rng: &mut DetRng, lo: u64, hi: u64) -> u64 {
+    uniform(rng, lo, hi).min(uniform(rng, lo, hi))
+}
+
+/// `n` requests across the window: most arrive uniformly at random (a Poisson process, given how
+/// many arrive), a quarter crowd into three short bursts. Sorted by arrival.
+fn storm_plan(n: usize, seed: u64) -> Vec<StormRequest> {
+    const MS: u64 = 1_000_000;
+    let mut rng = DetRng::new(seed);
+    let window = STORM_WINDOW_MS * MS;
+    let bursts: Vec<(u64, u64)> = (0..3).map(|_| (uniform(&mut rng, 20, 290) * MS, uniform(&mut rng, 3, 10) * MS)).collect();
+    let mut arrivals: Vec<u64> = (0..n)
+        .map(|_| {
+            if rng.next_usize(4) == 0 {
+                let (center, width) = bursts[rng.next_usize(bursts.len())];
+                // Around the burst's centre: the sum of two draws peaks there.
+                let offset = rng.next_u64() % width + rng.next_u64() % width;
+                (center + offset).saturating_sub(width).min(window - 1)
+            } else {
+                rng.next_u64() % window
+            }
+        })
+        .collect();
+    arrivals.sort_unstable();
+    arrivals
+        .into_iter()
+        .enumerate()
+        .map(|(index, arrival)| StormRequest {
+            index,
+            arrival: arrival | 1,
+            handler: Work { ms: skewed(&mut rng, 10, 120), cleanup_ms: uniform(&mut rng, 1, 6) },
+            db: Work { ms: skewed(&mut rng, 20, 220), cleanup_ms: uniform(&mut rng, 4, 18) },
+            upload: (rng.next_usize(3) == 0).then(|| Work { ms: uniform(&mut rng, 60, 300), cleanup_ms: uniform(&mut rng, 2, 10) }),
+            finalize_ms: uniform(&mut rng, 1, 3),
+        })
+        .collect()
+}
+
+/// A request's arrival as a virtual time.
+fn arrives(req: &StormRequest) -> Time {
+    Time::from_nanos(ORIGIN_NS + req.arrival)
+}
+
+/// How one of a request's tasks ended, as it tells whoever joins it.
+#[derive(Clone, Copy, Debug)]
+enum Ended {
+    /// It did its work and committed its obligation.
+    Done,
+    /// It saw the cancel, cleaned up, and aborted its obligation. `cleaned_up` is when the cleanup
+    /// ended (`None`: the masked polls ran out first).
+    Cancelled { cleaned_up: Option<Time> },
+    /// It could not take its obligation.
+    NoObligation,
+}
+
+/// What the storm's connection tasks and the harness write down as the run goes.
+#[derive(Default)]
+struct StormLog {
+    /// A request's task -> how it ended, as its connection task joined it.
+    ended: StdMutex<BTreeMap<String, Result<Ended, String>>>,
+    /// A region -> its request (`None`: the server).
+    regions: StdMutex<BTreeMap<String, Option<usize>>>,
+    /// Regions opened since the harness last looked, which need their finalizers.
+    unfinalized: StdMutex<Vec<(Option<usize>, RegionId, u64)>>,
+    /// Finalizers that ran: (request or server, start, end).
+    finalizers: StdMutex<Vec<(Option<usize>, u64, u64)>>,
+    /// The tasks the runtime ran those finalizers in (each in its region).
+    finalizer_tasks: StdMutex<BTreeSet<String>>,
+    /// Anything that did not go as the program intends; any at all fails the run.
+    problems: StdMutex<Vec<String>>,
+}
+
+impl StormLog {
+    fn opened(&self, request: Option<usize>, region: RegionId, finalize_ms: u64) {
+        lock(&self.regions).insert(rid(region), request);
+        lock(&self.unfinalized).push((request, region, finalize_ms));
+    }
+    fn problem(&self, text: String) {
+        lock(&self.problems).push(text);
+    }
+}
+
+/// The handler: reserves a send permit on the response channel (a two-phase send), works, sends
+/// the response. Cancelled, it writes a 503 to the client (real work after the cancel, masked as
+/// in `storm_work`), then gives the permit back.
+async fn storm_handler(cx: Cx, tx: mpsc::Sender<u16>, work: Work) -> Ended {
+    let Ok(permit) = tx.reserve(&cx).await else {
+        return Ended::NoObligation;
+    };
+    match sleep_cx(&cx, ms(work.ms)).await {
+        Ok(()) => {
+            let _ = permit.send(200);
+            Ended::Done
+        }
+        Err(_) => {
+            let wrote_503 = commit_section(&cx, CLEANUP_POLLS, sleep_cx(&cx, ms(work.cleanup_ms))).await;
+            drop(permit); // aborts the reservation with reason `cancel`
+            Ended::Cancelled { cleaned_up: wrote_503.ok().map(|()| cx.now()) }
+        }
+    }
+}
+
+/// The database call and the upload: each holds an obligation of `kind` (a transaction, an I/O
+/// operation) while it works, and commits it when done.
+async fn storm_work(cx: Cx, kind: ObligationKind, work: Work) -> Ended {
+    let Ok(Some(token)) = cx.try_register_obligation_checked(kind, cx.task_id()) else {
+        return Ended::NoObligation;
+    };
+    // site:begin storm-work
+    match sleep_cx(&cx, ms(work.ms)).await {
+        Ok(()) => {
+            token.commit();
+            Ended::Done
+        }
+        Err(_) => {
+            // Cancelled: roll back the transaction, or tell the peer the upload is off. That is
+            // real work after the cancel, which every checkpoint now refuses; commit_section runs
+            // it with the cancel masked, for a few polls at most. Then give the obligation back.
+            let cleaned = commit_section(&cx, CLEANUP_POLLS, sleep_cx(&cx, ms(work.cleanup_ms))).await;
+            token.abort(ObligationAbortReason::Cancel);
+            Ended::Cancelled { cleaned_up: cleaned.ok().map(|()| cx.now()) }
+        }
+    }
+    // site:end
+}
+
+/// The listener, in the server's region: a region for each request it accepts, until the server is
+/// cancelled. Then it stops accepting, and waits for every request it accepted to drain.
+async fn storm_listener(cx: Cx, log: Arc<StormLog>, plan: Vec<StormRequest>, tx: mpsc::Sender<u16>) -> &'static str {
+    let mut conns = Vec::new();
+    // site:begin storm
+    for req in plan {
+        // Wait for the next request. Once the server is cancelled, the wait fails: stop accepting.
+        if sleep_until_cx(&cx, arrives(&req)).await.is_err() {
+            break;
+        }
+        // Each request it accepts gets a region of its own, inside the server's.
+        let Ok(region) = cx.open_child_region(ChildRegionSpec::inherit()).await else {
+            // site:skip
+            log.problem(format!("request {}: no region", req.index));
+            // site:resume
+            break;
+        };
+        // site:skip
+        log.opened(Some(req.index), region.region_id(), req.finalize_ms);
+        let conn_log = Arc::clone(&log);
+        // site:resume
+        let (rcx, tx) = (region.cx(), tx.clone());
+        let mut tasks = vec![
+            rcx.spawn(move |cx| storm_handler(cx, tx, req.handler)),
+            rcx.spawn(move |cx| storm_work(cx, ObligationKind::Transaction, req.db)),
+        ];
+        if let Some(upload) = req.upload {
+            tasks.push(rcx.spawn(move |cx| storm_work(cx, ObligationKind::IoOp, upload)));
+        }
+        // A connection task in the server's region waits for them, then closes the request's region.
+        conns.push(cx.spawn(move |cx| async move {
+            // site:skip
+            if tasks.iter().any(Result::is_err) {
+                conn_log.problem(format!("request {}: a task was not admitted", req.index));
+            }
+            // site:resume
+            for task in tasks.iter_mut().flatten() {
+                let ended = task.join(&cx).await;
+                // site:skip
+                lock(&conn_log.ended).insert(tid(task.task_id()), ended.map_err(|e| e.to_string()));
+                // site:resume
+            }
+            let closed = region.close().await;
+            // site:skip
+            if let Err(e) = closed {
+                conn_log.problem(format!("request {}: close: {e}", req.index));
+            }
+            // site:resume
+        }));
+    }
+    // Stop accepting, and wait for every request accepted to drain.
+    for conn in conns.iter_mut().flatten() {
+        let _ = conn.join(&cx).await;
+    }
+    // site:end
+    if conns.iter().any(Result::is_err) {
+        log.problem("a connection task was not admitted".into());
+    }
+    if cx.is_cancel_requested() { "cancelled" } else { "ok" }
+}
+
+async fn storm_body(cx: Cx, log: Arc<StormLog>, plan: Vec<StormRequest>, mut ready: oneshot::Receiver<()>, cancel_at: Option<u64>) -> Result<(), String> {
+    let server = cx.open_child_region(ChildRegionSpec::inherit()).await.map_err(|e| e.to_string())?;
+    log.opened(None, server.region_id(), SERVER_FINALIZE_MS);
+    // A permit for every request: no handler ever waits for one.
+    let (tx, _responses) = mpsc::channel::<u16>(plan.len().max(1));
+    let l = Arc::clone(&log);
+    let mut listener = server.cx().spawn(move |cx| storm_listener(cx, l, plan, tx)).map_err(|e| e.to_string())?;
+    // The harness gives the server its finalizer while this waits (see `storm`), so even a cancel
+    // at 0 ms finds it in place.
+    ready.recv(&cx).await.map_err(|e| format!("storm: not started: {e}"))?;
+
+    let slot = StdMutex::new(Some(server));
+    let canceller = async {
+        let Some(at_ms) = cancel_at else { return };
+        let _ = sleep_cx(&cx, ms(at_ms)).await;
+        if let Some(server) = lock(&slot).as_ref() {
+            let _ = server.cancel(user_cancel(&cx, "shutdown"));
+        }
+    };
+    // The server closes once its listener has finished, and with it every request it accepted.
+    let work = async {
+        let _ = listener.join(&cx).await;
+        let server = lock(&slot).take();
+        if let Some(server) = server
+            && let Err(e) = server.close().await
+        {
+            log.problem(format!("server close: {e}"));
+        }
+    };
+    // A cancel that falls due after the server closed is never sent.
+    alongside(work, canceller).await;
+    Ok(())
+}
+
+/// Give a region its finalizer: `finalize_ms` of work ("flush the access log", "close the listener
+/// socket"), which the runtime runs once the region's tasks have drained, masked, in a task of its own.
+fn storm_finalizer(lab: &mut LabRuntime, log: &Arc<StormLog>, request: Option<usize>, region: RegionId, finalize_ms: u64) -> bool {
+    let log = Arc::clone(log);
+    lab.state.register_async_finalizer(region, async move {
+        let Some(cx) = Cx::current() else {
+            log.problem("a finalizer ran without a context".into());
+            return;
+        };
+        let start = rel(cx.now());
+        lock(&log.finalizer_tasks).insert(tid(cx.task_id()));
+        if let Err(e) = sleep_cx(&cx, ms(finalize_ms)).await {
+            log.problem(format!("finalizer {request:?}: {e}"));
+        }
+        lock(&log.finalizers).push((request, start, rel(cx.now())));
+    })
+}
+
+fn storm(request: &Value) -> Out {
+    let n = uint(request, "requests", 96, 1..=MAX_STORM_REQUESTS)? as usize;
+    // Clamped, like a slider; `cancel_ms` in the response is the time the run used.
+    let cancel_ms = clamped(request, "cancel_ms", 160, 0..=1_000)?;
+    let cancel = choice(request, "cancel", &["server", "none"])?;
+    let seed = seed_of(request, 7)?;
+    let plan = storm_plan(n, seed);
+    let log = Arc::new(StormLog::default());
+    let (ready, ready_rx) = oneshot::channel::<()>();
+    let cancel_at = (cancel == "server").then_some(cancel_ms);
+    let (l, p) = (Arc::clone(&log), plan.clone());
+    let config = crowded(seed, STORM_TRACE_CAPACITY);
+    let (mut lab, handle) = start_lab(config, true, move |cx| storm_body(cx, l, p, ready_rx, cancel_at))?;
+
+    // Whenever the program has opened regions, give them their finalizers before time moves on.
+    // The server's comes first, in the opening instant; then the program may go on.
+    let mut ready = Some(ready);
+    drive(&mut lab, |lab| {
+        let opened = std::mem::take(&mut *lock(&log.unfinalized));
+        for (request, region, finalize_ms) in opened {
+            if !storm_finalizer(lab, &log, request, region, finalize_ms) {
+                log.problem(format!("{} refused its finalizer", rid(region)));
+            }
+        }
+        if let Some(ready) = ready.take_if(|_| lock(&log.regions).values().any(Option::is_none)) {
+            let _ = ready.send_blocking(());
+        }
+    })?;
+    let run = finish(lab, handle, Mode::Plain)?;
+    output("storm", run.output)?;
+    if let Some(problem) = lock(&log.problems).first() {
+        return Err(Fail(format!("storm: {problem}")));
+    }
+    if run.events.len() >= STORM_TRACE_CAPACITY {
+        return Err(Fail("storm: the trace overflowed its buffer".into()));
+    }
+
+    let t = tables(&run.events);
+    let regions = lock(&log.regions).clone();
+    let ended = lock(&log.ended).clone();
+    let finalizer_tasks = lock(&log.finalizer_tasks).clone();
+    // Each request task holds one obligation, whose kind names the task.
+    let held: BTreeMap<&str, &str> = t.obligations.iter().map(|(_, o)| (o.task.as_str(), o.kind.as_str())).collect();
+    // The request tasks (those in a request's region, apart from its finalizer), in the order the
+    // trace first saw them; each request lists its own. Their outcomes are what they told their
+    // connection task.
+    let mut index_of = BTreeMap::new();
+    let mut per_request: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut tasks = Vec::new();
+    for (id, row) in &t.tasks {
+        let Some(&Some(r)) = regions.get(&row.region) else { continue };
+        if finalizer_tasks.contains(id) {
+            continue;
+        }
+        let kind = match held.get(id.as_str()) {
+            Some(&"send_permit") => "handler",
+            Some(&"transaction") => "db",
+            Some(&"io_op") => "upload",
+            other => return Err(Fail(format!("storm: request task {id} holds {other:?}"))),
+        };
+        let (outcome, cleanup_ns) = match ended.get(id) {
+            Some(Ok(Ended::Done)) => ("ok", None),
+            Some(Ok(Ended::Cancelled { cleaned_up: Some(at) })) => ("cancelled", Some(rel(*at))),
+            other => return Err(Fail(format!("storm: request task {id} ended {other:?}"))),
+        };
+        index_of.insert(id.clone(), tasks.len());
+        per_request[r].push(tasks.len());
+        tasks.push(json!({
+            "r": r, "kind": kind, "spawned": row.spawned, "cancel_requested": row.cancel_requested,
+            "cleanup_ns": cleanup_ns, "completed": row.completed, "outcome": outcome,
+        }));
+    }
+    if tasks.len() != ended.len() {
+        return Err(Fail(format!("storm: the trace shows {} request tasks, their connections joined {}", tasks.len(), ended.len())));
+    }
+    let mut obligations = Vec::new();
+    for (id, o) in &t.obligations {
+        let Some(&task) = index_of.get(&o.task) else {
+            return Err(Fail(format!("storm: obligation {id} is held by {}, not a request task", o.task)));
+        };
+        obligations.push(json!({
+            "r": tasks[task]["r"], "task": task, "kind": o.kind,
+            "reserved": o.reserved, "resolved": o.resolved, "state": o.state,
+        }));
+    }
+    let region_of = |request: Option<usize>| {
+        let id = regions.iter().find(|(_, r)| **r == request).map(|(id, _)| id.as_str())?;
+        t.regions.iter().find(|(k, _)| k == id).map(|(_, row)| row)
+    };
+    let by_request: BTreeMap<usize, &RegionRow> = regions
+        .iter()
+        .filter_map(|(id, r)| Some((((*r)?), t.regions.iter().find(|(k, _)| k == id).map(|(_, row)| row)?)))
+        .collect();
+    let requests: Vec<Value> = plan
+        .iter()
+        .map(|req| {
+            let region = by_request.get(&req.index);
+            json!({
+                "arrival": req.arrival,
+                "accepted": region.is_some(),
+                "opened": region.and_then(|r| r.opened),
+                "cancel_requested": region.and_then(|r| r.cancel_requested),
+                "close_begin": region.and_then(|r| r.close_begin),
+                "closed": region.and_then(|r| r.closed),
+                "tasks": per_request[req.index],
+            })
+        })
+        .collect();
+    let server = region_of(None).ok_or_else(|| Fail("storm: the trace has no server region".into()))?;
+    let mut finalizers = lock(&log.finalizers).clone();
+    finalizers.sort_by_key(|&(r, start, end)| (start, end, r));
+
+    let accepted = by_request.len();
+    let outcome_count = |want: &str| tasks.iter().filter(|k| k["outcome"] == want).count();
+    let state_count = |want: &str| obligations.iter().filter(|o| o["state"] == want).count();
+    Ok(json!({
+        "op": "storm",
+        "seed": seed,
+        "cancel": cancel,
+        "cancel_ms": cancel_ms,
+        "requests": requests,
+        "tasks": tasks,
+        "obligations": obligations,
+        "finalizers": finalizers.iter().map(|&(r, start, end)| json!({ "r": r, "start": start, "end": end })).collect::<Vec<_>>(),
+        "server": {
+            "opened": server.opened, "cancel_requested": server.cancel_requested,
+            "close_begin": server.close_begin, "closed": server.closed,
+        },
+        "totals": {
+            "requests": n, "accepted": accepted, "refused": n - accepted, "tasks": tasks.len(),
+            "ok": outcome_count("ok"), "cancelled": outcome_count("cancelled"),
+            "obligations": obligations.len(), "committed": state_count("committed"),
+            "aborted": state_count("aborted"), "leaked": state_count("leaked"),
+        },
+        "events_count": run.events.len(),
+        "report": report_json(&run.report, ORIGIN_NS),
+    }))
+}
+
+/* ========== hedge: tail latency, hedged requests, losers drained ========== */
+
+/// What a replica call ended with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reply {
+    Answered,
+    Cancelled,
+    NoLease,
+}
+
+/// One call to a replica: it holds a lease on the replica while the call is open, and commits it
+/// with the answer. Cancelled (it lost the hedge), it aborts the lease.
+async fn replica(cx: Cx, latency_ns: u64) -> Reply {
+    let Ok(Some(lease)) = cx.try_register_obligation_checked(ObligationKind::Lease, cx.task_id()) else {
+        return Reply::NoLease;
+    };
+    match sleep_cx(&cx, Duration::from_nanos(latency_ns)).await {
+        Ok(()) => {
+            lease.commit();
+            Reply::Answered
+        }
+        Err(_) => {
+            lease.abort(ObligationAbortReason::Cancel);
+            Reply::Cancelled
+        }
+    }
+}
+
+/// A replica's latency: usually fast, 6 to 30 ms, skewed long like a log-normal (the mean of three
+/// uniform draws, taken in log space); `slow_pct` percent of the time slow, 180 to 600 ms, a GC
+/// pause or a sick node.
+fn replica_latency(rng: &mut DetRng, slow_pct: u64) -> u64 {
+    if (rng.next_usize(100) as u64) < slow_pct {
+        return uniform(rng, 180_000_000, 600_000_000);
+    }
+    let unit = |rng: &mut DetRng| (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let x = (unit(rng) + unit(rng) + unit(rng)) / 3.0;
+    (6.0e6 * 5.0f64.powf(x)) as u64
+}
+
+/// One hedged request, as it went.
+#[derive(Clone, Copy, Default)]
+struct HedgedCall {
+    latency: u64,
+    backup_started: bool,
+    backup_won: bool,
+    /// The losing call was cancelled, gave back its lease, and its region closed before the hedge
+    /// returned.
+    loser_drained: bool,
+}
+
+/// Per-request results, written by the request tasks.
+type Slots<T> = Arc<StdMutex<Vec<Option<T>>>>;
+
+async fn hedged_request(cx: Cx, primary: u64, backup: u64, hedge: Duration) -> Result<HedgedCall, String> {
+    // site:begin hedge
+    // Call the primary; if it has not answered within `hedge`, call a backup too. The first answer
+    // wins. Before hedge_scoped returns, the loser is cancelled and drained: its lease given back,
+    // its region closed.
+    let start = cx.now();
+    let report = cx
+        .hedge_scoped(hedge, move |cx| replica(cx, primary), move |cx| replica(cx, backup))
+        .await
+        .map_err(|e| e.to_string())?;
+    let latency = cx.now().duration_since(start);
+    let ScopedHedgeStop::Winner(winner) = report.stop else {
+        return Err(format!("no winner: {:?}", report.stop));
+    };
+    // site:end
+    let answered = |task: &ScopedHedgeTask<Reply>| matches!(task, ScopedHedgeTask::Joined(Ok(Reply::Answered)));
+    let cancelled = |task: &ScopedHedgeTask<Reply>| matches!(task, ScopedHedgeTask::Joined(Ok(Reply::Cancelled)));
+    let backup_won = winner == ScopedHedgeBranch::Backup;
+    let (won, lost) = if backup_won { (&report.backup, &report.primary) } else { (&report.primary, &report.backup) };
+    if !answered(&won.task) {
+        return Err(format!("the winner did not answer: {:?}", won.task));
+    }
+    if !closed(&report.primary.close) || !closed(&report.backup.close) {
+        return Err("a hedge branch's region did not close cleanly".into());
+    }
+    Ok(HedgedCall {
+        latency,
+        backup_started: report.backup_started,
+        backup_won,
+        loser_drained: report.backup_started && cancelled(&lost.task) && closed(&lost.close),
+    })
+}
+
+/// A private region's close receipt says it closed: drained, finalized, quiescent.
+fn closed<C, E>(close: &Option<Result<C, E>>) -> bool {
+    close.as_ref().is_some_and(Result::is_ok)
+}
+
+/// The latency at percentile `p` (nearest rank) of sorted latencies.
+fn percentile(sorted: &[u64], p: u64) -> u64 {
+    let rank = (sorted.len() as u64 * p).div_ceil(100).max(1);
+    sorted[(rank - 1) as usize]
+}
+
+fn latency_json(latencies: &[u64]) -> Value {
+    let mut sorted = latencies.to_vec();
+    sorted.sort_unstable();
+    json!({
+        "latency_ns": latencies,
+        "p50": percentile(&sorted, 50), "p95": percentile(&sorted, 95),
+        "p99": percentile(&sorted, 99), "max": sorted.last(),
+    })
+}
+
+/// Room for the trace of the busiest hedged run (2 000 requests, every one hedged: 64 001 events); it
+/// grows only as needed. A run that outgrew it would fail rather than report a partial trace.
+const HEDGE_TRACE_CAPACITY: usize = 1 << 18;
+
+/// Committed, aborted and leaked obligations in a trace.
+fn obligation_counts(events: &[TraceEvent]) -> Value {
+    let count = |kind: &str| events.iter().filter(|e| e.kind.to_string() == kind).count();
+    json!({
+        "committed": count("obligation_commit"),
+        "aborted": count("obligation_abort"),
+        "leaked": count("obligation_leak"),
+    })
+}
+
+/// The hedge's requests arrive one per virtual millisecond, a steady 1 000 a second.
+const HEDGE_ARRIVAL_MS: u64 = 1;
+
+/// Run `n` requests, each its own task with `call(i)` its body, request `i` arriving at `i *
+/// every`; collect what each returns.
+fn run_requests<T, F, Fut>(seed: u64, capacity: usize, n: usize, every: Duration, call: F) -> Result<(Vec<T>, LabRun<Result<(), String>>), Fail>
+where
+    T: Send + 'static,
+    F: Fn(Cx, usize) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T, String>> + Send + 'static,
+{
+    let slots: Slots<T> = Arc::new(StdMutex::new((0..n).map(|_| None).collect()));
+    let s = Arc::clone(&slots);
+    let config = crowded(seed, capacity);
+    let run = run_lab(config, true, move |cx| async move {
+        let call = Arc::new(call);
+        let origin = cx.now();
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            sleep_until_cx(&cx, origin + every * i as u32).await.map_err(|e| e.to_string())?;
+            let (call, s) = (Arc::clone(&call), Arc::clone(&s));
+            let handle = cx
+                .spawn(move |cx| async move {
+                    let result = (*call)(cx, i).await;
+                    match result {
+                        Ok(value) => {
+                            lock(&s)[i] = Some(value);
+                            Ok(())
+                        }
+                        Err(e) => Err(format!("request {i}: {e}")),
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            handles.push(handle);
+        }
+        for mut handle in handles {
+            handle.join(&cx).await.map_err(|e| e.to_string())??;
+        }
+        Ok::<(), String>(())
+    })?;
+    if run.events.len() >= capacity {
+        return Err(Fail("the trace overflowed its buffer".into()));
+    }
+    let values = std::mem::take(&mut *lock(&slots));
+    let values = values.into_iter().collect::<Option<Vec<T>>>().ok_or_else(|| Fail("a request did not finish".into()))?;
+    Ok((values, run))
+}
+
+fn hedge(request: &Value) -> Out {
+    let n = uint(request, "requests", 800, 10..=2_000)? as usize;
+    let hedge_ms = uint(request, "hedge_ms", 40, 1..=500)?;
+    let slow_pct = uint(request, "slow_pct", 6, 0..=50)?;
+    let seed = seed_of(request, 11)?;
+    // Each request's primary and backup latencies, the same in both runs. The primary's are odd
+    // nanoseconds and the backup's even, while arrivals and the hedge delay are whole milliseconds,
+    // so a primary never answers in the very instant its backup starts or answers: every hedge has
+    // one winner and one loser that is cancelled.
+    let mut rng = DetRng::new(seed);
+    let latencies: Arc<Vec<(u64, u64)>> = Arc::new(
+        (0..n).map(|_| (replica_latency(&mut rng, slow_pct) | 1, replica_latency(&mut rng, slow_pct) & !1)).collect(),
+    );
+
+    // The baseline: the primary alone.
+    let l = Arc::clone(&latencies);
+    let (baseline, base_run) = run_requests(seed, HEDGE_TRACE_CAPACITY, n, ms(HEDGE_ARRIVAL_MS), move |cx, i| {
+        let primary = l[i].0;
+        async move {
+            let start = cx.now();
+            match replica(cx.clone(), primary).await {
+                Reply::Answered => Ok(cx.now().duration_since(start)),
+                other => Err(format!("{other:?}")),
+            }
+        }
+    })
+    .map_err(|Fail(e)| Fail(format!("hedge, baseline: {e}")))?;
+    output("hedge", base_run.output)?;
+
+    // Hedged: a backup after `hedge_ms`, first answer wins, the loser drained.
+    let l = Arc::clone(&latencies);
+    let delay = ms(hedge_ms);
+    let (hedged, run) = run_requests(seed, HEDGE_TRACE_CAPACITY, n, ms(HEDGE_ARRIVAL_MS), move |cx, i| {
+        let (primary, backup) = l[i];
+        hedged_request(cx, primary, backup, delay)
+    })
+    .map_err(|Fail(e)| Fail(format!("hedge, hedged: {e}")))?;
+    output("hedge", run.output)?;
+
+    let hedges = hedged.iter().filter(|h| h.backup_started).count();
+    let mut hedged_json = latency_json(&hedged.iter().map(|h| h.latency).collect::<Vec<_>>());
+    hedged_json["hedges"] = json!(hedges);
+    hedged_json["backup_wins"] = json!(hedged.iter().filter(|h| h.backup_won).count());
+    hedged_json["losers_drained"] = json!(hedged.iter().filter(|h| h.loser_drained).count());
+    // Extra replica calls, as a share of requests (two decimals).
+    hedged_json["extra_load_pct"] = json!((hedges as f64 * 10_000.0 / n as f64).round() / 100.0);
+    hedged_json["obligations"] = obligation_counts(&run.events);
+    let mut baseline_json = latency_json(&baseline);
+    baseline_json["obligations"] = obligation_counts(&base_run.events);
+    // The baseline's own run, in brief: every oracle passed and the lab's own test passed.
+    baseline_json["oracles_passed"] = json!(base_run.report.oracle_report.all_passed() && base_run.report.lab_test_passed());
+    Ok(json!({
+        "op": "hedge",
+        "seed": seed,
+        "requests": n,
+        "hedge_ms": hedge_ms,
+        "slow_pct": slow_pct,
+        "arrival_ms": HEDGE_ARRIVAL_MS,
+        "baseline": baseline_json,
+        "hedged": hedged_json,
+        "report": report_json(&run.report, ORIGIN_NS),
+    }))
+}
+
+/* ========== breaker: a circuit breaker through an outage ========== */
+
+/// A call's deadline: past it, the call is cancelled and drained, and counts as a failure.
+const CALL_TIMEOUT_MS: u64 = 300;
+/// How long a call to a service that is down hangs, if nothing stops it (virtual ms).
+const HANG_MS: u64 = 3_600_000;
+const BUCKET_NS: u64 = 50_000_000;
+/// Room for the trace of the busiest breaker run (2 400 calls, 4 s of outage, no breaker: 48 001
+/// events); it grows only as needed. A run that outgrew it would fail rather than report a partial trace.
+const BREAKER_TRACE_CAPACITY: usize = 1 << 18;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CallResult {
+    Ok,
+    Failed,
+    Rejected,
+}
+
+/// The downstream service. It holds a connection lease while a call is open. Up, it answers after
+/// `answer_ns`; down (`None`), it hangs. A call the caller cancels aborts the lease.
+async fn downstream(cx: Cx, answer_ns: Option<u64>) -> bool {
+    let Ok(Some(lease)) = cx.try_register_obligation_checked(ObligationKind::Lease, cx.task_id()) else {
+        return false;
+    };
+    let wait = answer_ns.map_or(ms(HANG_MS), Duration::from_nanos);
+    if sleep_cx(&cx, wait).await.is_ok() {
+        lease.commit();
+        true
+    } else {
+        lease.abort(ObligationAbortReason::Cancel);
+        false
+    }
+}
+
+async fn breaker_call(cx: Cx, breaker: Option<Arc<CircuitBreaker>>, answer_ns: Option<u64>) -> Result<CallResult, String> {
+    // site:begin breaker
+    // With a breaker, ask it first: while it is open the call fails at once, without waiting.
+    let permit = match &breaker {
+        Some(breaker) => match breaker.acquire_guarded(cx.now()) {
+            Ok(permit) => Some(permit),
+            Err(_) => return Ok(CallResult::Rejected),
+        },
+        None => None,
+    };
+    // The call runs in a region of its own under a 300 ms timeout. Past it, the call is cancelled
+    // and drained (its connection lease given back) before timeout_scoped returns.
+    let report = cx
+        .timeout_scoped(ms(CALL_TIMEOUT_MS), move |cx| downstream(cx, answer_ns))
+        .await
+        .map_err(|e| e.to_string())?;
+    let answered = matches!(report.stop, ScopedTimeoutStop::TaskFinished)
+        && matches!(report.task, ScopedTimeoutTask::Joined(Ok(true)));
+    // The breaker counts each answer and each failure; enough failures in a row open it.
+    match permit {
+        Some(permit) if answered => permit.record_success(cx.now()),
+        Some(permit) => permit.record_failure("timed out", cx.now()),
+        None => {}
+    }
+    // site:end
+    if !report.close.as_ref().is_some_and(Result::is_ok) {
+        return Err("the call's region did not close cleanly".into());
+    }
+    Ok(if answered { CallResult::Ok } else { CallResult::Failed })
+}
+
+fn breaker_state_name(state: BreakerState) -> &'static str {
+    match state {
+        BreakerState::Closed { .. } => "closed",
+        BreakerState::Open { .. } => "open",
+        BreakerState::HalfOpen { .. } => "half_open",
+    }
+}
+
+fn breaker(request: &Value) -> Out {
+    let rps = uint(request, "rps", 120, 20..=400)?;
+    let duration_ms = uint(request, "duration_ms", 3_000, 500..=6_000)?;
+    let outage_start_ms = uint(request, "outage_start_ms", 800, 0..=6_000)?;
+    let outage_ms = uint(request, "outage_ms", 1_100, 0..=4_000)?;
+    let threshold = uint(request, "threshold", 5, 1..=50)? as u32;
+    let cooldown_ms = uint(request, "cooldown_ms", 400, 20..=3_000)?;
+    let use_breaker = flag(request, "breaker", true)?;
+    let seed = seed_of(request, 21)?;
+
+    // Requests at a fixed rate; each one's answer time if the service is up when it calls.
+    let n = (duration_ms * rps / 1_000) as usize;
+    let (outage_start, outage_end) = (outage_start_ms * 1_000_000, (outage_start_ms + outage_ms) * 1_000_000);
+    let mut rng = DetRng::new(seed);
+    let plan: Arc<Vec<(u64, Option<u64>)>> = Arc::new(
+        (0..n as u64)
+            .map(|i| {
+                let arrival = i * 1_000_000_000 / rps;
+                let answer = skewed(&mut rng, 8_000_000, 25_000_000);
+                let down = (outage_start..outage_end).contains(&arrival);
+                (arrival, (!down).then_some(answer))
+            })
+            .collect(),
+    );
+
+    // asupersync's CircuitBreaker: open after `threshold` failures in a row; after `cooldown_ms`,
+    // let one probe through (half-open); two good probes close it. Every change of state is noted
+    // with the virtual time of the call that caused it.
+    let states: Arc<StdMutex<Vec<(u64, &'static str)>>> = Arc::new(StdMutex::new(vec![(0, "closed")]));
+    let breaker = use_breaker.then(|| {
+        let states = Arc::clone(&states);
+        let mut policy = CircuitBreakerPolicy {
+            name: "downstream".into(),
+            failure_threshold: threshold,
+            success_threshold: 2,
+            open_duration: ms(cooldown_ms),
+            half_open_max_probes: 1,
+            ..Default::default()
+        };
+        policy.on_state_change = Some(Arc::new(move |_from: BreakerState, to: BreakerState, _metrics: &CircuitBreakerMetrics| {
+            let t = Cx::current().map_or(u64::MAX, |cx| rel(cx.now()));
+            lock(&states).push((t, breaker_state_name(to)));
+        }));
+        Arc::new(CircuitBreaker::new(policy))
+    });
+
+    let calls: Slots<(u64, u64, CallResult)> = Arc::new(StdMutex::new(vec![None; n]));
+    let (p, b, c) = (Arc::clone(&plan), breaker.clone(), Arc::clone(&calls));
+    let config = crowded(seed, BREAKER_TRACE_CAPACITY);
+    let run = run_lab(config, true, move |cx| async move {
+        let origin = cx.now();
+        let mut handles = Vec::with_capacity(p.len());
+        for (i, &(arrival, answer)) in p.iter().enumerate() {
+            sleep_until_cx(&cx, origin + Duration::from_nanos(arrival)).await.map_err(|e| e.to_string())?;
+            let (b, c) = (b.clone(), Arc::clone(&c));
+            let handle = cx
+                .spawn(move |cx| async move {
+                    let start = rel(cx.now());
+                    let result = breaker_call(cx.clone(), b, answer).await?;
+                    lock(&c)[i] = Some((start, rel(cx.now()), result));
+                    Ok::<(), String>(())
+                })
+                .map_err(|e| e.to_string())?;
+            handles.push(handle);
+        }
+        for mut handle in handles {
+            handle.join(&cx).await.map_err(|e| e.to_string())??;
+        }
+        Ok::<(), String>(())
+    })?;
+    output("breaker", run.output)?;
+    if run.events.len() >= BREAKER_TRACE_CAPACITY {
+        return Err(Fail("breaker: the trace overflowed its buffer".into()));
+    }
+    let calls = std::mem::take(&mut *lock(&calls))
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Fail("breaker: a call did not finish".into()))?;
+    let states = lock(&states).clone();
+    if states.iter().any(|&(t, _)| t == u64::MAX) {
+        return Err(Fail("breaker: a state change outside any task".into()));
+    }
+
+    // 50 ms buckets, from the first call to the last answer. Offered and rejected calls count where
+    // they arrive; answers and failures where they end, with the p95 of those calls' latencies;
+    // in_flight is the most calls open at once with the service during the bucket.
+    let last_end = calls.iter().map(|c| c.1).max().unwrap_or(0);
+    let buckets = ((duration_ms + CALL_TIMEOUT_MS) * 1_000_000).max(last_end + 1).div_ceil(BUCKET_NS) as usize;
+    let bucket = |t: u64| ((t / BUCKET_NS) as usize).min(buckets - 1);
+    let (mut offered, mut ok, mut failed, mut rejected) = (vec![0u32; buckets], vec![0u32; buckets], vec![0u32; buckets], vec![0u32; buckets]);
+    let mut ended: Vec<Vec<u64>> = vec![Vec::new(); buckets];
+    // Calls open with the service: +1 when one starts, -1 when it ends (ends first at a tie).
+    let mut changes: Vec<(u64, i32)> = Vec::new();
+    for &(start, end, result) in &calls {
+        offered[bucket(start)] += 1;
+        match result {
+            CallResult::Rejected => rejected[bucket(start)] += 1,
+            CallResult::Ok | CallResult::Failed => {
+                if result == CallResult::Ok { ok[bucket(end)] += 1 } else { failed[bucket(end)] += 1 }
+                ended[bucket(end)].push(end - start);
+                changes.extend([(start, 1), (end, -1)]);
+            }
+        }
+    }
+    changes.sort_unstable_by_key(|&(t, d)| (t, d));
+    let mut in_flight = vec![0i32; buckets];
+    let (mut open, mut next) = (0i32, 0usize);
+    for (b, peak) in in_flight.iter_mut().enumerate() {
+        // A call that ends at the bucket's first instant is not open in it: let it go before the
+        // count starts (a timeout that started on a bucket boundary ends on one).
+        let first = b as u64 * BUCKET_NS;
+        while next < changes.len() && changes[next] == (first, -1) {
+            open -= 1;
+            next += 1;
+        }
+        *peak = open;
+        let end = first + BUCKET_NS;
+        while next < changes.len() && (changes[next].0 < end || b == buckets - 1) {
+            open += changes[next].1;
+            *peak = (*peak).max(open);
+            next += 1;
+        }
+    }
+    let p95: Vec<Option<u64>> = ended
+        .iter_mut()
+        .map(|l| {
+            l.sort_unstable();
+            (!l.is_empty()).then(|| percentile(l, 95))
+        })
+        .collect();
+    let count = |want: CallResult| calls.iter().filter(|c| c.2 == want).count();
+    let waiting: u64 = calls.iter().filter(|c| c.2 == CallResult::Failed).map(|c| c.1 - c.0).sum();
+    Ok(json!({
+        "op": "breaker",
+        "seed": seed,
+        "rps": rps,
+        "duration_ms": duration_ms,
+        "outage_start_ms": outage_start_ms,
+        "outage_ms": outage_ms,
+        "threshold": threshold,
+        "cooldown_ms": cooldown_ms,
+        "breaker": use_breaker,
+        "timeout_ms": CALL_TIMEOUT_MS,
+        "buckets": {
+            "t_ns": (0..buckets as u64).map(|b| b * BUCKET_NS).collect::<Vec<_>>(),
+            "offered": offered, "ok": ok, "failed": failed, "rejected": rejected,
+            "in_flight": in_flight, "p95_ns": p95,
+        },
+        "states": if use_breaker {
+            states.iter().map(|&(t, state)| json!({ "t": t, "state": state })).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        },
+        "totals": {
+            "offered": n, "ok": count(CallResult::Ok), "failed": count(CallResult::Failed),
+            "rejected": count(CallResult::Rejected), "time_waiting_on_failures_ns": waiting,
+        },
+        "obligations": obligation_counts(&run.events),
+        "report": report_json(&run.report, ORIGIN_NS),
+    }))
+}
+
+/* ========== actors: a supervised GenServer, its callers, a crash and a restart ========== */
+
+/// The supervisor's pause before it restarts a failed ledger (virtual ms).
+const LEDGER_BACKOFF_MS: u64 = 20;
+/// The ledger's mailbox: room for every client's call and cast at once, so no sender waits for a slot.
+const LEDGER_MAILBOX: usize = 64;
+const AUDIT_NOTES: [&str; 5] = ["limit check", "statement run", "fraud screen", "reconcile", "kyc refresh"];
+
+/// A call to the ledger. The reply is the balance (after the deposit).
+#[derive(Clone, Copy)]
+enum Request {
+    Deposit(u64),
+    Balance,
+}
+
+/// A cast to the ledger: an audit note, fire and forget.
+struct Audit(&'static str);
+
+/// What a client sends at one step of its plan.
+#[derive(Clone, Copy)]
+enum Msg {
+    Call(Request),
+    Cast(&'static str),
+}
+
+/// One step of a client's plan: think, then send.
+#[derive(Clone, Copy)]
+struct Step {
+    think_ms: u64,
+    msg: Msg,
+}
+
+/// A message as the figure labels it.
+fn msg_label(msg: Msg) -> String {
+    match msg {
+        Msg::Call(Request::Deposit(n)) => format!("deposit {n}"),
+        Msg::Call(Request::Balance) => "balance".into(),
+        Msg::Cast(note) => format!("audit: {note}"),
+    }
+}
+
+/// Each client's plan, drawn from the seed: `calls` calls (two in three a deposit of 1 to 20, else a
+/// balance), and between calls, one time in three, an audit cast; 2 to 15 ms of thinking before
+/// each. A plan ends with a call, so by the time every client has its last answer, the ledger has
+/// handled every cast sent to it (its mailbox is first in, first out).
+fn actor_plans(clients: usize, calls: usize, seed: u64) -> Vec<Vec<Step>> {
+    let mut rng = DetRng::new(seed);
+    (0..clients)
+        .map(|_| {
+            let mut plan = Vec::new();
+            for i in 0..calls {
+                if i > 0 && rng.next_usize(3) == 0 {
+                    let note = AUDIT_NOTES[rng.next_usize(AUDIT_NOTES.len())];
+                    plan.push(Step { think_ms: uniform(&mut rng, 2, 15), msg: Msg::Cast(note) });
+                }
+                let request = if rng.next_usize(3) == 0 { Request::Balance } else { Request::Deposit(uniform(&mut rng, 1, 20)) };
+                plan.push(Step { think_ms: uniform(&mut rng, 2, 15), msg: Msg::Call(request) });
+            }
+            plan
+        })
+        .collect()
+}
+
+/// The ledger generation clients call. Each generation publishes itself here once its server is up.
+#[derive(Clone)]
+struct Live {
+    generation: u64,
+    server: GenServerRef<LedgerServer>,
+    /// The server's task (its runtime id), which the monitor watches.
+    task: TaskId,
+}
+
+/// What every generation of the ledger shares.
+struct LedgerShared {
+    /// Calls handled by every generation, counted together: the `crash_at`-th one fails (0: none).
+    calls: Arc<AtomicU64>,
+    crash_at: u64,
+    seed: u64,
+    directory: watch::Sender<Option<Live>>,
+    log: Arc<ActorLog>,
+}
+
+/// The ledger: a GenServer holding a balance. Each generation starts from 0.
+struct LedgerServer {
+    generation: u64,
+    balance: u64,
+    calls: Arc<AtomicU64>,
+    crash_at: u64,
+    crashed: bool,
+    /// Told the server's task id once the server has run its init.
+    started: Option<oneshot::Sender<TaskId>>,
+    /// How long each message takes, drawn per generation.
+    rng: DetRng,
+    log: Arc<ActorLog>,
+}
+
+impl LedgerServer {
+    /// 1 to 4 ms of work for one message.
+    fn work(&mut self) -> Duration {
+        ms(uniform(&mut self.rng, 1, 4))
+    }
+}
+
+/// What a GenServer's handlers return.
+type Handler<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+// site:begin actors
+impl GenServer for LedgerServer {
+    type Call = Request;
+    type Reply = u64;
+    type Cast = Audit; // handle_cast files the note: 1 to 4 ms of work
+    // site:skip
+    type Info = SystemMsg;
+    // site:resume
+
+    fn handle_call(&mut self, cx: &Cx, request: Request, reply: gen_server::Reply<u64>) -> Handler<'_> {
+        let cx = cx.clone();
+        Box::pin(async move {
+            // site:skip
+            let k = self.log.handled(self.generation, msg_label(Msg::Call(request)), &cx);
+            // site:resume
+            let crash = self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.crash_at;
+            let _ = sleep_cx(&cx, self.work()).await; // 1 to 4 ms of work
+            if crash {
+                // Fail before applying it: give up the reply (the call fails; its obligation is
+                // aborted) and cancel this server, whose loop stops and aborts the calls queued.
+                let _ = reply.abort();
+                self.crashed = true;
+                cx.cancel_with(CancelKind::User, Some("ledger crashed"));
+                // site:skip
+                self.log.finished(self.generation, k, None, true, &cx);
+                // site:resume
+                return;
+            }
+            if let Request::Deposit(amount) = request {
+                self.balance += amount;
+            }
+            let _ = reply.send(self.balance);
+            // site:skip
+            self.log.finished(self.generation, k, Some(self.balance), false, &cx);
+            // site:resume
+        })
+    }
+    // site:skip
+
+    fn handle_cast(&mut self, cx: &Cx, audit: Audit) -> Handler<'_> {
+        let cx = cx.clone();
+        Box::pin(async move {
+            let k = self.log.handled(self.generation, msg_label(Msg::Cast(audit.0)), &cx);
+            let _ = sleep_cx(&cx, self.work()).await; // file the note
+            self.log.finished(self.generation, k, None, false, &cx);
+        })
+    }
+
+    /// Tell the generation that spawned this server that it is up (its start waits for this, as
+    /// OTP's start_link waits for init), with the server's task id.
+    fn on_start(&mut self, cx: &Cx) -> Handler<'_> {
+        if let Some(started) = self.started.take() {
+            let _ = started.send(cx, cx.task_id());
+        }
+        Box::pin(async {})
+    }
+    // site:resume
+}
+
+// site:skip
+/// A client: think, then call or cast, step by step. A call that fails waits for the ledger's next
+/// generation, and goes again.
+// site:resume
+async fn ledger_client(cx: Cx, me: Lane, mut ledger: watch::Receiver<Option<Live>>, plan: Vec<Step>) {
+    // site:skip
+    me.started(&cx);
+    // site:resume
+    let mut failed = 0; // the last generation a call of ours failed on
+    for step in plan {
+        let _ = sleep_cx(&cx, ms(step.think_ms)).await;
+        loop {
+            // The generation the supervisor has up (after a failure, a newer one).
+            let up = ledger.wait_for(&cx, |l| l.as_ref().is_some_and(|l| l.generation > failed)).await;
+            let Ok(Some(live)) = up.map(|l| l.clone_inner()) else { return };
+            // site:skip
+            let row = me.sent(live.generation, step.msg, &cx);
+            // site:resume
+            match step.msg {
+                // Fire and forget: a note cast to a ledger that is down is lost.
+                Msg::Cast(note) => {
+                    let _ = live.server.cast(&cx, Audit(note)).await;
+                }
+                Msg::Call(request) => {
+                    let answer = live.server.call(&cx, request).await;
+                    // site:skip
+                    me.answered(row, &answer, &cx);
+                    // site:resume
+                    if answer.is_err() {
+                        failed = live.generation; // it went down: wait for the restart, and go again
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+    }
+}
+// site:end
+
+/// One generation of the supervised child `ledger`: spawn the server in this generation's region,
+/// wait for its init (as OTP's start_link does), publish it, and wait for it to stop. A crash is
+/// this child's failure, `Outcome::Err`, which the supervisor restarts after its backoff; a stop at
+/// shutdown is a cancellation, which it does not.
+async fn ledger_generation(cx: Cx, managed: ManagedGeneration, shared: Arc<LedgerShared>) -> Outcome<(), &'static str> {
+    let (generation, start) = (managed.number, rel(cx.now()));
+    let log = &shared.log;
+    let (started, mut up) = oneshot::channel::<TaskId>();
+    let server = LedgerServer {
+        generation,
+        balance: 0,
+        calls: Arc::clone(&shared.calls),
+        crash_at: shared.crash_at,
+        crashed: false,
+        started: Some(started),
+        rng: DetRng::new(shared.seed ^ generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        log: Arc::clone(log),
+    };
+    let mut server = match cx.spawn_gen_server(server, LEDGER_MAILBOX) {
+        Ok(server) => server,
+        Err(e) => {
+            log.problem(format!("generation {generation}: spawn: {e}"));
+            return Outcome::Err("the ledger could not start");
+        }
+    };
+    let task = up.recv(&cx).await.ok();
+    let up_at = task.map(|_| (rel(cx.now()), log.next()));
+    if let Some(task) = task {
+        let _ = shared.directory.send(Some(Live { generation, server: server.server_ref(), task }));
+    } else {
+        log.problem(format!("generation {generation}: the server never started"));
+    }
+    // Until the server stops: it crashed, or the application is stopping.
+    let stopped = server.join(&cx).await;
+    let outcome = match &stopped {
+        Ok(ledger) if ledger.crashed => Outcome::Err("ledger crashed"),
+        _ => match cx.cancel_reason() {
+            Some(reason) => Outcome::Cancelled(reason),
+            None => Outcome::Ok(()),
+        },
+    };
+    let label = match &outcome {
+        Outcome::Ok(()) => "ok",
+        Outcome::Err(_) => "err",
+        Outcome::Cancelled(_) => "cancelled",
+        Outcome::Panicked(_) => "panicked",
+    };
+    let end = (rel(cx.now()), log.next());
+    lock(&log.generations).push(GenerationRecord {
+        generation,
+        task,
+        start,
+        up: up_at,
+        end,
+        outcome: label,
+        balance: stopped.as_ref().ok().map(|ledger| ledger.balance),
+    });
+    outcome
+}
+
+/// The monitor: it watches each generation of the ledger the supervisor starts. When the watched
+/// server's task ends, for any reason, the runtime sends it one DOWN with the reason.
+async fn ledger_monitor(cx: Cx, mut ledger: watch::Receiver<Option<Live>>, log: Arc<ActorLog>) {
+    let mut watched = 0;
+    loop {
+        let up = ledger.wait_for(&cx, |l| l.as_ref().is_some_and(|l| l.generation > watched)).await;
+        let Ok(Some(live)) = up.map(|l| l.clone_inner()) else { return };
+        watched = live.generation;
+        let monitor = match cx.monitor(live.task).await {
+            Ok(monitor) => monitor,
+            Err(e) => return log.problem(format!("monitor generation {}: {e}", live.generation)),
+        };
+        // Cancelled at shutdown, before the ledger is: it stops watching.
+        let Ok(down) = monitor.down(&cx).await else { return };
+        let reason = match &down.reason {
+            DownReason::Normal => "normal".to_string(),
+            DownReason::Error(e) => format!("error: {e}"),
+            DownReason::Cancelled(r) => format!("cancelled ({r})"),
+            DownReason::Panicked(p) => format!("panicked: {p}"),
+        };
+        let received = (rel(cx.now()), log.next());
+        lock(&log.downs).push(DownRecord { generation: live.generation, task: down.monitored, received, reason, normal: down.reason.is_normal() });
+    }
+}
+
+async fn actors_body(cx: Cx, shared: Arc<LedgerShared>, live: watch::Receiver<Option<Live>>, plans: Vec<Vec<Step>>) -> Result<Value, String> {
+    let err = |e: &dyn Display| e.to_string();
+    // The ledger, the only child of a one-for-one supervisor that restarts it 20 ms after it fails.
+    let ledger_region = cx.open_child_region(ChildRegionSpec::inherit()).await.map_err(|e| err(&e))?;
+    let s = Arc::clone(&shared);
+    let ledger = ManagedChildBinding::new("ledger", ManagedRestartMode::Transient, move |cx: Cx, generation: ManagedGeneration| {
+        ledger_generation(cx, generation, Arc::clone(&s))
+    });
+    let policy = RestartPolicy::OneForOne;
+    let mut supervisor = SupervisorBuilder::new("ledger_sup")
+        .with_restart_policy(policy)
+        .child(ChildSpec::new("ledger", unused_legacy_start))
+        .compile()
+        .map_err(|e| format!("compile: {e:?}"))?
+        .bind_managed(
+            vec![ledger],
+            SupervisionConfig::new(3, Duration::from_secs(60))
+                .with_restart_policy(policy)
+                .with_backoff(BackoffStrategy::Fixed(ms(LEDGER_BACKOFF_MS))),
+        )
+        .map_err(|e| format!("bind: {e:?}"))?
+        .spawn(ledger_region.cx())
+        .map_err(|e| format!("spawn: {e}"))?;
+
+    // The monitor, then the clients, each in a region of their own. (A call's reply obligation is
+    // its caller's, and an obligation may not live in the root region.)
+    let monitor_region = cx.open_child_region(ChildRegionSpec::inherit()).await.map_err(|e| err(&e))?;
+    let (rx, l) = (live.clone(), Arc::clone(&shared.log));
+    let mut monitor = monitor_region.cx().spawn(move |cx| ledger_monitor(cx, rx, l)).map_err(|e| err(&e))?;
+    let clients_region = cx.open_child_region(ChildRegionSpec::inherit()).await.map_err(|e| err(&e))?;
+    let mut clients = Vec::with_capacity(plans.len());
+    for (i, plan) in plans.into_iter().enumerate() {
+        let (me, rx) = (Lane { index: i + 1, log: Arc::clone(&shared.log) }, live.clone());
+        clients.push(clients_region.cx().spawn(move |cx| ledger_client(cx, me, rx, plan)).map_err(|e| err(&e))?);
+    }
+    drop(live);
+    for client in &mut clients {
+        client.join(&cx).await.map_err(|e| err(&e))?;
+    }
+    clients_region.close().await.map_err(|e| err(&e))?;
+
+    // Every client is done: stop the application, the last started first (as an OTP application
+    // stops its children): the monitor, then the supervisor with the ledger. Each region is
+    // cancelled, drained, finalized and closed.
+    let shutdown = CancelReason::shutdown().with_timestamp(cx.now()).with_region(cx.region_id()).with_task(cx.task_id());
+    monitor_region.cancel(shutdown.clone()).map_err(|e| err(&e))?;
+    let _ = monitor.join(&cx).await;
+    monitor_region.close().await.map_err(|e| err(&e))?;
+    ledger_region.cancel(shutdown).map_err(|e| err(&e))?;
+    let report = supervisor.join().await.map_err(|e| format!("supervisor: {e}"))?;
+    ledger_region.close().await.map_err(|e| err(&e))?;
+    Ok(json!({
+        "outcome": format!("{:?}", report.outcome),
+        "started": report.started,
+        "restart_batches": report.restart_batches,
+    }))
+}
+
+/// How a client's send ended, as it saw it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Answer {
+    /// A call's reply: the balance.
+    Reply(u64),
+    /// The call reached the ledger, which never replied: its reply was aborted (`CallError::NoReply`).
+    NoReply,
+    /// The ledger had stopped: the call was refused before it reached the mailbox.
+    Stopped,
+    /// A cast: fire and forget. Whether the ledger handled it is read off what it handled.
+    Cast,
+}
+
+/// A call or cast a client sent.
+struct SentRecord {
+    seq: u64,
+    lane: usize,
+    generation: u64,
+    msg: Msg,
+    sent: u64,
+    /// When the client had its answer (a cast returns at once).
+    done: Option<u64>,
+    answer: Option<Answer>,
+}
+
+/// A message the ledger took from its mailbox: when, and when it was done with it (and its order
+/// within that instant).
+struct HandledRecord {
+    label: String,
+    start: u64,
+    end: Option<(u64, u64)>,
+    /// A call's reply.
+    balance: Option<u64>,
+    crashed: bool,
+}
+
+struct GenerationRecord {
+    generation: u64,
+    task: Option<TaskId>,
+    start: u64,
+    /// When its server had run its init and was published to the clients.
+    up: Option<(u64, u64)>,
+    end: (u64, u64),
+    outcome: &'static str,
+    /// The server's balance when it stopped.
+    balance: Option<u64>,
+}
+
+struct DownRecord {
+    generation: u64,
+    task: TaskId,
+    received: (u64, u64),
+    reason: String,
+    normal: bool,
+}
+
+/// What the actors scenario's tasks write down as the run goes (bookkeeping, not a figure).
+#[derive(Default)]
+struct ActorLog {
+    /// Orders what happens within one virtual instant.
+    seq: AtomicU64,
+    sends: StdMutex<Vec<SentRecord>>,
+    /// Per generation, the messages its server took, in order.
+    handled: StdMutex<BTreeMap<u64, Vec<HandledRecord>>>,
+    generations: StdMutex<Vec<GenerationRecord>>,
+    downs: StdMutex<Vec<DownRecord>>,
+    /// Each client's task, by lane.
+    clients: StdMutex<BTreeMap<usize, String>>,
+    /// Anything that did not go as the program intends; any at all fails the run.
+    problems: StdMutex<Vec<String>>,
+}
+
+impl ActorLog {
+    fn next(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst)
+    }
+    fn problem(&self, text: String) {
+        lock(&self.problems).push(text);
+    }
+    /// The server of `generation` took a message; returns its place in that generation's order.
+    fn handled(&self, generation: u64, label: String, cx: &Cx) -> usize {
+        let mut handled = lock(&self.handled);
+        let list = handled.entry(generation).or_default();
+        list.push(HandledRecord { label, start: rel(cx.now()), end: None, balance: None, crashed: false });
+        list.len() - 1
+    }
+    fn finished(&self, generation: u64, k: usize, balance: Option<u64>, crashed: bool, cx: &Cx) {
+        let end = (rel(cx.now()), self.next());
+        if let Some(h) = lock(&self.handled).get_mut(&generation).and_then(|list| list.get_mut(k)) {
+            h.end = Some(end);
+            h.balance = balance;
+            h.crashed = crashed;
+        }
+    }
+}
+
+/// A client's lane in the figure, and where it writes what it sends.
+struct Lane {
+    index: usize,
+    log: Arc<ActorLog>,
+}
+
+impl Lane {
+    fn started(&self, cx: &Cx) {
+        lock(&self.log.clients).insert(self.index, tid(cx.task_id()));
+    }
+    fn sent(&self, generation: u64, msg: Msg, cx: &Cx) -> usize {
+        let sent = rel(cx.now());
+        let cast = matches!(msg, Msg::Cast(_));
+        let (done, answer) = if cast { (Some(sent), Some(Answer::Cast)) } else { (None, None) };
+        let record = SentRecord { seq: self.log.next(), lane: self.index, generation, msg, sent, done, answer };
+        let mut sends = lock(&self.log.sends);
+        sends.push(record);
+        sends.len() - 1
+    }
+    fn answered(&self, row: usize, answer: &Result<u64, CallError>, cx: &Cx) {
+        let answer = match answer {
+            Ok(balance) => Answer::Reply(*balance),
+            Err(CallError::NoReply) => Answer::NoReply,
+            Err(CallError::ServerStopped) => Answer::Stopped,
+            Err(e) => {
+                self.log.problem(format!("client-{}: call: {e}", self.index));
+                Answer::Stopped
+            }
+        };
+        let mut sends = lock(&self.log.sends);
+        sends[row].done = Some(rel(cx.now()));
+        sends[row].answer = Some(answer);
+    }
+}
+
+/// One row of the figure's message log, with its place in time.
+struct MessageRow {
+    kind: &'static str,
+    from: usize,
+    to: usize,
+    sent: u64,
+    handled: Option<u64>,
+    done: Option<u64>,
+    label: String,
+    ok: bool,
+    generation: u64,
+    /// Sorts rows: time, then the order things happened within that instant.
+    order: (u64, u64, usize),
+}
+
+fn actors(request: &Value) -> Out {
+    let clients = uint(request, "clients", 4, 2..=6)? as usize;
+    let calls = uint(request, "calls", 5, 2..=12)? as usize;
+    let crash_at = uint(request, "crash_at", 7, 0..=72)?;
+    let seed = seed_of(request, 5)?;
+    let plans = actor_plans(clients, calls, seed);
+    let log = Arc::new(ActorLog::default());
+    let (directory, live) = watch::channel::<Option<Live>>(None);
+    let shared = Arc::new(LedgerShared { calls: Arc::new(AtomicU64::new(0)), crash_at, seed, directory, log: Arc::clone(&log) });
+    let run = run_lab(timed(seed), true, move |cx| actors_body(cx, shared, live, plans))?;
+    let supervisor = output("actors", run.output)?;
+    if run.events.len() >= TRACE_CAPACITY {
+        return Err(Fail("actors: the trace overflowed its buffer".into()));
+    }
+    let problem = |text: String| Fail(format!("actors: {text}"));
+    if let Some(p) = lock(&log.problems).first() {
+        return Err(problem(p.clone()));
+    }
+
+    let sends = std::mem::take(&mut *lock(&log.sends));
+    let handled = std::mem::take(&mut *lock(&log.handled));
+    let mut generations = std::mem::take(&mut *lock(&log.generations));
+    generations.sort_by_key(|g| g.generation);
+    let downs = std::mem::take(&mut *lock(&log.downs));
+    let client_tasks = lock(&log.clients).clone();
+    if Some(generations.len() as u64) != supervisor["started"].as_u64() {
+        return Err(problem(format!("{} generations recorded, {} started", generations.len(), supervisor["started"])));
+    }
+    if sends.iter().any(|s| s.answer.is_none()) {
+        return Err(problem("a send has no answer".into()));
+    }
+
+    // What each generation's server handled. Its mailbox is first in, first out, and a client's send
+    // reaches the mailbox in the same step it is written down, so the k-th message a generation took
+    // is the k-th one enqueued to it. (A cast is fire and forget, so whether it reached the mailbox
+    // is not known; one refused by a stopped server was sent after every message that server
+    // handled, so it can only fall in the unhandled tail.) Replaying each generation's balance
+    // through them checks the match against every reply its clients received, and its final balance.
+    let enqueued = |s: &SentRecord| matches!(s.answer, Some(Answer::Reply(_) | Answer::NoReply | Answer::Cast));
+    let mut took: Vec<Option<&HandledRecord>> = vec![None; sends.len()];
+    let no_handled = Vec::new();
+    for g in &generations {
+        let list = handled.get(&g.generation).unwrap_or(&no_handled);
+        let queue: Vec<usize> = (0..sends.len()).filter(|&i| sends[i].generation == g.generation && enqueued(&sends[i])).collect();
+        if list.len() > queue.len() {
+            return Err(problem(format!("generation {} handled {} messages, {} were sent to it", g.generation, list.len(), queue.len())));
+        }
+        let mut balance = 0;
+        for (h, &i) in list.iter().zip(&queue) {
+            let s = &sends[i];
+            if msg_label(s.msg) != h.label || h.end.is_none() {
+                return Err(problem(format!("generation {} handled {:?}, expected {:?}", g.generation, h.label, msg_label(s.msg))));
+            }
+            took[i] = Some(h);
+            if let Msg::Call(request) = s.msg {
+                let expected = if h.crashed {
+                    Answer::NoReply
+                } else {
+                    if let Request::Deposit(n) = request {
+                        balance += n;
+                    }
+                    Answer::Reply(balance)
+                };
+                if s.answer != Some(expected) || (!h.crashed && h.balance != Some(balance)) {
+                    return Err(problem(format!("client-{} {:?} answered {:?}, expected {expected:?}", s.lane, h.label, s.answer)));
+                }
+            }
+        }
+        // Still queued when the server stopped: calls aborted unanswered, casts dropped.
+        for &i in &queue[list.len()..] {
+            if matches!(sends[i].msg, Msg::Call(_)) && sends[i].answer != Some(Answer::NoReply) {
+                return Err(problem(format!("client-{} {} was never handled, yet answered", sends[i].lane, msg_label(sends[i].msg))));
+            }
+        }
+        if g.balance != Some(balance) {
+            return Err(problem(format!("generation {} stopped with {:?}, its replies add up to {balance}", g.generation, g.balance)));
+        }
+    }
+
+    // The reply obligations, from the runtime's trace. A call that reached the mailbox reserved two
+    // in its client's task, in this order: the mailbox slot (committed as the call is enqueued) and
+    // the reply (committed with the reply, or aborted). A refused call reserved none.
+    let t = tables(&run.events);
+    let mut reply_of: BTreeMap<usize, &ObligationRow> = BTreeMap::new();
+    for (&lane, task) in &client_tasks {
+        let held: Vec<&ObligationRow> = t.obligations.iter().filter(|(_, o)| &o.task == task).map(|(_, o)| o).collect();
+        let reached: Vec<usize> = (0..sends.len())
+            .filter(|&i| sends[i].lane == lane && matches!(sends[i].answer, Some(Answer::Reply(_) | Answer::NoReply)))
+            .collect();
+        if held.len() != 2 * reached.len() {
+            return Err(problem(format!("client-{lane} holds {} obligations for {} calls", held.len(), reached.len())));
+        }
+        for (pair, &i) in held.chunks(2).zip(&reached) {
+            let (slot, reply, s) = (pair[0], pair[1], &sends[i]);
+            let answered = matches!(s.answer, Some(Answer::Reply(_)));
+            let fits = slot.kind == "send_permit"
+                && reply.kind == "send_permit"
+                && slot.state == "committed"
+                && slot.reserved == Some(s.sent)
+                && slot.resolved == Some(s.sent)
+                && reply.reserved == Some(s.sent)
+                && reply.resolved.is_some_and(|r| r >= s.sent && Some(r) <= s.done)
+                && reply.state == if answered { "committed" } else { "aborted" };
+            if !fits {
+                return Err(problem(format!("client-{lane}'s {} does not match its obligations", msg_label(s.msg))));
+            }
+            if answered && took[i].and_then(|h| h.end).map(|e| e.0) != reply.resolved {
+                return Err(problem(format!("client-{lane}'s reply to {} was not committed when sent", msg_label(s.msg))));
+            }
+            reply_of.insert(i, reply);
+        }
+    }
+
+    // The message log.
+    const LEDGER: usize = 0;
+    let monitor_lane = clients + 1;
+    let mut rows: Vec<MessageRow> = Vec::new();
+    let mut row_of_send = vec![0usize; sends.len()];
+    let push = |rows: &mut Vec<MessageRow>, mut row: MessageRow| {
+        row.order.2 = rows.len();
+        rows.push(row);
+        rows.len() - 1
+    };
+    let crash = handled
+        .iter()
+        .flat_map(|(generation, list)| list.iter().map(move |h| (*generation, h)))
+        .find(|(_, h)| h.crashed)
+        .map(|(generation, h)| (generation, h.end.unwrap_or_default()));
+    // The crash first: within its instant, it comes before the errors it causes.
+    if let Some((generation, end)) = crash {
+        let label = handled[&generation].iter().find(|h| h.crashed).map(|h| format!("crash: {}", h.label)).unwrap_or_default();
+        let done = generations.iter().find(|g| g.generation == generation).map(|g| g.end.0);
+        let row = MessageRow { kind: "crash", from: LEDGER, to: LEDGER, sent: end.0, handled: None, done, label, ok: false, generation, order: (end.0, end.1, 0) };
+        push(&mut rows, row);
+    }
+    for (i, s) in sends.iter().enumerate() {
+        let h = took[i];
+        let label = msg_label(s.msg);
+        let is_call = matches!(s.msg, Msg::Call(_));
+        let (done, ok) = if is_call {
+            (s.done, matches!(s.answer, Some(Answer::Reply(_))))
+        } else {
+            (h.and_then(|h| h.end).map(|e| e.0), h.is_some())
+        };
+        let kind = if is_call { "call" } else { "cast" };
+        let row = MessageRow { kind, from: s.lane, to: LEDGER, sent: s.sent, handled: h.map(|h| h.start), done, label, ok, generation: s.generation, order: (s.sent, s.seq, 0) };
+        row_of_send[i] = push(&mut rows, row);
+        let base = MessageRow { kind: "reply", from: LEDGER, to: s.lane, sent: 0, handled: s.done, done: None, label: String::new(), ok: false, generation: s.generation, order: (0, 0, 0) };
+        match s.answer {
+            Some(Answer::Reply(balance)) => {
+                let at = h.and_then(|h| h.end).unwrap_or_default();
+                push(&mut rows, MessageRow { sent: at.0, label: format!("balance {balance}"), ok: true, order: (at.0, at.1, 0), ..base });
+            }
+            Some(Answer::NoReply) => {
+                // When the runtime saw the reply given up: the crash, or the drain that followed it.
+                let at = reply_of.get(&i).and_then(|o| o.resolved).unwrap_or_default();
+                let why = if h.is_some_and(|h| h.crashed) { "error: ledger crashed" } else { "error: aborted in drain" };
+                let seq = crash.filter(|(generation, _)| *generation == s.generation).map_or(s.seq, |(_, end)| end.1);
+                push(&mut rows, MessageRow { kind: "error", sent: at, label: why.into(), order: (at, seq, 0), ..base });
+            }
+            Some(Answer::Stopped) => {
+                push(&mut rows, MessageRow { kind: "error", sent: s.sent, label: "error: server stopped".into(), order: (s.sent, s.seq, 0), ..base });
+            }
+            _ => {}
+        }
+    }
+    for pair in generations.windows(2) {
+        let (before, after) = (&pair[0], &pair[1]);
+        let label = format!("restart: generation {}", after.generation);
+        let row = MessageRow {
+            kind: "restart", from: LEDGER, to: LEDGER, sent: before.end.0, handled: Some(after.start), done: after.up.map(|u| u.0),
+            label, ok: true, generation: after.generation, order: (before.end.0, before.end.1, 0),
+        };
+        push(&mut rows, row);
+    }
+    for d in &downs {
+        // Sent when the server's task ended, as the runtime's trace has it.
+        let ended = t.tasks.iter().find(|(id, _)| *id == tid(d.task)).and_then(|(_, r)| r.completed);
+        let Some(ended) = ended else {
+            return Err(problem(format!("the trace has no end for {}", tid(d.task))));
+        };
+        let row = MessageRow {
+            kind: "down", from: LEDGER, to: monitor_lane, sent: ended, handled: Some(d.received.0), done: None,
+            label: format!("DOWN: {}", d.reason), ok: d.normal, generation: d.generation, order: (ended, d.received.1, 0),
+        };
+        push(&mut rows, row);
+    }
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&r| rows[r].order);
+    let mut index = vec![0usize; rows.len()];
+    for (at, &r) in order.iter().enumerate() {
+        index[r] = at;
+    }
+    for r in &rows {
+        if r.handled.is_some_and(|h| h < r.sent) || r.done.is_some_and(|d| d < r.handled.unwrap_or(r.sent)) {
+            return Err(problem(format!("{} {:?} is out of order", r.kind, r.label)));
+        }
+    }
+
+    let obligations: Vec<Value> = reply_of
+        .iter()
+        .map(|(&i, o)| json!({ "call": index[row_of_send[i]], "reserved": o.reserved, "resolved": o.resolved, "state": o.state }))
+        .collect();
+    let messages: Vec<Value> = order
+        .iter()
+        .map(|&r| {
+            let m = &rows[r];
+            json!({
+                "kind": m.kind, "from": m.from, "to": m.to, "sent": m.sent, "handled": m.handled,
+                "done": m.done, "label": m.label, "ok": m.ok, "gen": m.generation,
+            })
+        })
+        .collect();
+    let count = |kind: &str, ok: Option<bool>| rows.iter().filter(|r| r.kind == kind && ok.is_none_or(|ok| r.ok == ok)).count();
+    let state_count = |state: &str| reply_of.values().filter(|o| o.state == state).count();
+    // A retry: a call right after a failed call of the same client (it goes again before moving on).
+    let retries = (1..sends.len())
+        .filter(|&i| {
+            let prev = (0..i).rev().find(|&j| sends[j].lane == sends[i].lane);
+            prev.is_some_and(|j| matches!(sends[j].answer, Some(Answer::NoReply | Answer::Stopped)))
+        })
+        .count();
+    let mut lanes = vec!["ledger".to_string()];
+    lanes.extend((1..=clients).map(|c| format!("client-{c}")));
+    lanes.push("monitor".into());
+    Ok(json!({
+        "op": "actors",
+        "seed": seed,
+        "clients": clients,
+        "calls": calls,
+        "crash_at": crash_at,
+        "backoff_ms": LEDGER_BACKOFF_MS,
+        "lanes": lanes,
+        "messages": messages,
+        "generations": generations.iter().map(|g| json!({
+            "gen": g.generation, "start": g.start, "up": g.up.map(|u| u.0), "end": g.end.0, "outcome": g.outcome,
+            "task": g.task.map(tid), "balance": g.balance,
+        })).collect::<Vec<_>>(),
+        "obligations": obligations,
+        "totals": {
+            "calls": count("call", None), "calls_ok": count("call", Some(true)), "calls_failed": count("call", Some(false)),
+            "retries": retries, "casts": count("cast", None), "replies": count("reply", None),
+            "restarts": supervisor["restart_batches"], "downs": count("down", None),
+            "committed": state_count("committed"), "aborted": state_count("aborted"), "leaked": state_count("leaked"),
+        },
+        "events_count": run.events.len(),
+        "report": report_json(&run.report, ORIGIN_NS),
+    }))
+}
+
 /* ========== raptorq ========== */
 
 /// The most source symbols a request may ask for. Decoding cost grows faster than linearly (1024
@@ -1794,8 +3483,78 @@ fn supervise(request: &Value) -> Out {
 /// most 56 403.
 const MAX_SOURCE_SYMBOLS: usize = 1024;
 
+/// The largest payload a page may send to encode (decoded bytes).
+const MAX_PAYLOAD: usize = 256 * 1024;
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 (RFC 4648, with padding).
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { char::from(BASE64[(n >> (18 - 6 * i) & 63) as usize]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// Strict standard base64: the alphabet above, padded to a multiple of four with `=`, and no stray
+/// bits in the last character. Anything else is `None`.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.as_bytes();
+    if text.len() % 4 != 0 {
+        return None;
+    }
+    let value = |c: u8| BASE64.iter().position(|&a| a == c).map(|v| v as u32);
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for (q, quad) in text.chunks(4).enumerate() {
+        let last = q == text.len() / 4 - 1;
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for (i, &c) in quad[..4 - pad].iter().enumerate() {
+            n |= value(c)? << (18 - 6 * i);
+        }
+        let kept = 3 - pad;
+        // The bits below the last whole byte must be zero (`QQ==` is "A"; `QR==` is not base64).
+        if n & ((1 << (8 * (3 - kept))) - 1) != 0 {
+            return None;
+        }
+        out.extend((0..kept).map(|i| (n >> (16 - 8 * i)) as u8));
+    }
+    Some(out)
+}
+
+/// The page's own bytes to encode, if it sent any (`payload`, base64).
+fn payload_of(request: &Value) -> Result<Option<Vec<u8>>, Fail> {
+    match request.get("payload") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            if text.len() > MAX_PAYLOAD.div_ceil(3) * 4 {
+                return Err(Fail(format!("payload must be at most {MAX_PAYLOAD} bytes")));
+            }
+            let bytes = base64_decode(text).ok_or_else(|| Fail("payload must be standard base64, padded".into()))?;
+            if bytes.is_empty() || bytes.len() > MAX_PAYLOAD {
+                return Err(Fail(format!("payload must be 1 to {MAX_PAYLOAD} bytes, not {}", bytes.len())));
+            }
+            Ok(Some(bytes))
+        }
+        Some(other) => Err(Fail(format!("payload must be a base64 string, not {other}"))),
+    }
+}
+
 fn raptorq(request: &Value) -> Out {
-    let size = uint(request, "bytes", 16 * 1024, 1..=1 << 20)? as usize;
+    let given = payload_of(request)?;
+    let size = match &given {
+        // `bytes`, if also sent, must agree with the payload.
+        Some(bytes) => uint(request, "bytes", bytes.len() as u64, bytes.len() as u64..=bytes.len() as u64)? as usize,
+        None => uint(request, "bytes", 16 * 1024, 1..=1 << 20)? as usize,
+    };
+    let return_bytes = flag(request, "return_bytes", false)?;
     let symbol_size = uint(request, "symbol_size", 1024, 16..=8192)? as usize;
     let k = size.div_ceil(symbol_size);
     if k > MAX_SOURCE_SYMBOLS {
@@ -1805,9 +3564,12 @@ fn raptorq(request: &Value) -> Out {
     let drop_n = uint(request, "drop", 6, 0..=(k + repair) as u64)? as usize;
     let seed = seed_of(request, 42)?;
 
-    // A payload and a drop pattern from a seeded generator (no ambient entropy).
-    let mut rng = asupersync::util::DetRng::new(seed);
-    let payload: Vec<u8> = (0..size).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+    // A payload and a drop pattern from a seeded generator (no ambient entropy). The page's own
+    // payload replaces the generated one; the generator still makes it, so the same seed and size
+    // drop the same symbols either way.
+    let mut rng = DetRng::new(seed);
+    let generated: Vec<u8> = (0..size).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+    let payload = given.unwrap_or(generated);
     let source: Vec<Vec<u8>> = (0..k)
         .map(|i| {
             let mut s = payload[i * symbol_size..((i + 1) * symbol_size).min(size)].to_vec();
@@ -1851,7 +3613,7 @@ fn raptorq(request: &Value) -> Out {
     let rank = decoder.rank_status(&received).map_err(|e| Fail(format!("rank: {e:?}")))?;
     let decoded = decoder.decode(&received);
     let decode_ms = t.elapsed().as_secs_f64() * 1e3;
-    let (ok, detail, stats) = match decoded {
+    let (ok, detail, stats, recovered) = match decoded {
         Ok(result) => {
             let mut bytes: Vec<u8> = result.source.concat();
             bytes.truncate(size);
@@ -1863,12 +3625,12 @@ fn raptorq(request: &Value) -> Out {
             });
             // Recovered means byte for byte: the decoder's word alone is not taken for it.
             let same = bytes == payload;
-            (same, if same { "decoded" } else { "decoded, but the bytes differ" }.to_string(), stats)
+            (same, if same { "decoded" } else { "decoded, but the bytes differ" }.to_string(), stats, same.then_some(bytes))
         }
-        Err(e) => (false, format!("{e:?}"), Value::Null),
+        Err(e) => (false, format!("{e:?}"), Value::Null, None),
     };
     let params = decoder.params();
-    Ok(json!({
+    let mut response = json!({
         "op": "raptorq",
         "seed": seed,
         "bytes": size,
@@ -1890,5 +3652,10 @@ fn raptorq(request: &Value) -> Out {
         "stats": stats,
         "encode_ms": encode_ms,
         "decode_ms": decode_ms,
-    }))
+    });
+    // The recovered bytes themselves, when asked for and recovered (equal to the payload, checked above).
+    if return_bytes && let Some(bytes) = recovered {
+        response["decoded"] = json!(base64_encode(&bytes));
+    }
+    Ok(response)
 }

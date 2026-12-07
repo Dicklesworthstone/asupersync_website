@@ -37,7 +37,7 @@ export interface Shell {
 }
 
 export const DESCRIPTION =
-  "An async runtime for Rust where every task belongs to a region, cancellation is a protocol with a drain and a finalizer, and a lab runtime replays any schedule from its seed.";
+  "The async runtime for Rust where every task has an owner, a cancel drains and finalizes instead of dropping work, and every concurrency bug replays from its seed. Cancel a live server in your browser and watch nothing leak.";
 
 /** The site's pages, in the header when a page has no chapters of its own, and in the menu. */
 export const PAGES: [path: string, label: string][] = [

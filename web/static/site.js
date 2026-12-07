@@ -71,14 +71,14 @@ const LEGACY = {
   scheduler: "protocol", "capability-security": "capabilities", "macaroon-caveats": "capabilities",
   "budget-algebra": "budgets", "lab-runtime": "seeds", "cancellation-injection": "leak", "test-oracles": "oracles",
   "dpor-pruning": "explore", "foata-fingerprints": "seeds", "trace-replay-stability": "seeds",
-  "conformal-calibration": "oracles", "spork-otp": "supervision", "saga-compensation": "supervision",
+  "conformal-calibration": "maths", "spork-otp": "spork", "saga-compensation": "distributed",
   "calm-theorem": "supervision", "small-step-semantics": "model", "cancel-potential": "protocol",
-  "lyapunov-potential": "protocol", "adaptive-scheduler": "protocol", "spectral-deadlock": "oracles",
-  "exp3-scheduler": "protocol", "cancel-fuel": "protocol", performance: "cost", features: "protocols",
+  "lyapunov-potential": "protocol", "adaptive-scheduler": "protocol", "spectral-deadlock": "maths",
+  "exp3-scheduler": "protocol", "cancel-fuel": "protocol", performance: "proof", features: "protocols",
   code: "first", roadmap: "stack", flywheel: "regions", overview: "regions", "core-types": "outcome",
-  "formal-semantics": "model", "eprocess-monitoring": "oracles", timeline: "stack", "more-examples": "lab-test",
+  "formal-semantics": "model", "eprocess-monitoring": "maths", timeline: "stack", "more-examples": "lab-test",
   faq: "good-to-know", problem: "fountain", protocol: "protocol", adaptive: "tool", benchmarks: "measured",
-  bonding: "tool", security: "tool", agents: "tool", "fountain-codes": "protocols", "main-content": "main",
+  bonding: "tool", security: "tool", agents: "tool", "main-content": "main",
 };
 {
   // A malformed fragment ("%E0%A4%A") can't be decoded; it is simply not one of the old names.

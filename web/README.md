@@ -1,11 +1,18 @@
 # asupersync.com
 
-The site for asupersync, the cancel-correct async runtime for Rust. The home page makes the case in seven chapters: regions, cancellation, obligations, the lab, the stack, proof, and getting started. `/start/` is the on-ramp, from `cargo add` to a lab test that replays, and `/atp/` is the ATP file-transfer tool with a RaptorQ decode running in the page.
+The site for asupersync, the cancel-correct async runtime for Rust. The home page opens on a busy server cancelled mid-flight, shows the projects built on asupersync and its downloads (`src/chapters/adoption.ts`, counted by hand from GitHub and crates.io, with the date), sets its guarantees beside what tokio leaves to you, and makes the case in eight chapters: regions, cancellation, obligations, the lab, actors, the stack, proof, and getting started. `/start/` is the on-ramp, from `cargo add` to a lab test that replays, and `/atp/` is the ATP file-transfer tool, with a picture sent through RaptorQ in the page.
 
 Each figure is tagged with where its numbers come from:
 
-- **Runs in your browser.** The figure calls asupersync's deterministic lab runtime (`LabRuntime`), compiled to WebAssembly and run in a Web Worker. These are the hero's cancelled server, the timeline, the race, the budget, the leak, the schedule search, the seeds, the supervisor and the RaptorQ decode.
-- **From the record.** The figure draws what the build read from the repository: the module map, the ecosystem table, the Lean and TLA+ results, the test counts and the benchmark tables.
+- **Runs in your browser.** The figure calls asupersync's deterministic lab runtime (`LabRuntime`), compiled to WebAssembly and run in a Web Worker. These are:
+  - the hero: up to 256 requests, each in a region of its own, with the server cancelled mid-flight, drawn on a canvas;
+  - the timeline, the race, hedged requests (latency histograms of the same requests with and without a backup call);
+  - the budget, the leak, the schedule search, the seeds;
+  - a circuit breaker through an outage, run without and with the breaker;
+  - a supervised GenServer, its clients and a monitor, crashed when the visitor says, drawn as a sequence chart;
+  - the supervisor;
+  - RaptorQ: a 160 × 120 picture (`static/fountain.rgb`, raw RGB) encoded, some of its symbols lost and decoded byte for byte, or a picture of the visitor's own, scaled in the tab and never sent anywhere.
+- **From the record.** The figure draws what the build read from the repository: the module map, the ecosystem map, the Lean and TLA+ results, the test counts, and ATP's measurements against rsync.
 
 The code shown under live figures is the engine's own source, between `// site:begin` markers. The examples on `/start/` are the release's `examples/` files.
 
@@ -32,7 +39,15 @@ bun run dev         # serve out/ through the Worker on http://127.0.0.1:8803
 - writes the pages;
 - runs `src/check.ts`, which fails if a page, link target, asset or share image is missing, or the wrong size.
 
-The build also stops if a recorded run contradicts the page. Examples: an oracle failing in the hero's run, the leak not caught, the mutex fix failing a schedule, or the RaptorQ decode failing.
+The build also stops if a recorded run contradicts the page. Examples:
+- an oracle failing or an obligation leaking in the hero's run, or its cancel finding nothing in flight;
+- hedging not cutting p99;
+- the breaker not opening during the outage and closing after it;
+- a GenServer run failing an oracle or leaking a reply, or the recorded one not crashing and restarting exactly once;
+- the leak not caught, or the mutex fix failing a schedule;
+- the RaptorQ decode failing, or returning other bytes than the picture's.
+
+`bun run stills` draws the share images from the built pages: the hero's recorded run at the height of its drain, the guide's code, and the RaptorQ picture as it arrived and as it was rebuilt.
 
 `bun run test` type-checks and runs the engine tests. `bun run smoke [origin]` checks a running copy in Chrome, by default https://asupersync.com:
 - status codes;
@@ -52,12 +67,12 @@ For the hero, smoke checks that rerunning the build's inputs reproduces its trac
 | `engine/` | The WASI command that runs the lab runtime: `src/main.rs` (one JSON request in, one JSON response out), `build.sh`, `wasi.patch` |
 | `src/facts.ts` | Counts and tables read from the asupersync repository at build time |
 | `src/scenes.ts` | Each live figure's request and the shape of its response, shared by the build, the page and the tests |
-| `src/views.ts`, `src/heromap.ts`, `src/gantt.ts` | The markup and messages of the live figures, written by the build for the first state and by the page for each run |
-| `src/home.ts`, `src/chapters/` | The home page: the hero, the numbers, then one module per chapter |
+| `src/views.ts`, `src/heromap.ts`, `src/gantt.ts` | The markup and messages of the live figures, written by the build for the first state and by the page for each run; `heromap.ts` also draws the hero as batches of circles, which the build writes as the SVG still the page opens on and the page draws on its canvas |
+| `src/home.ts`, `src/chapters/` | The home page: the hero, the numbers, the projects built on asupersync (`adoption.ts`), tokio beside asupersync, then one module per chapter |
 | `src/guide.ts`, `src/atp.ts` | `/start/`, the 404 page, and `/atp/` |
 | `src/figures/`, `src/client/` | The page's scripts: one module per live figure, loaded as it nears the screen, and the engine worker |
 | `src/wasi.ts` | The WASI shim that runs the engine, in the worker and in the build |
-| `static/` | The stylesheets, the script every page shares, and the icon |
+| `static/` | The stylesheets, the script every page shares, the icon, and the RaptorQ figure's picture (`fountain.rgb`: 160 × 120, raw RGB, cropped from the repository's illustration) |
 | `worker.js`, `wrangler.jsonc` | The Cloudflare Worker that serves `out/`: the www redirect, the old site's addresses, the engine's content type, and year-long caching for `/assets/` |
 
 ## The old site's addresses

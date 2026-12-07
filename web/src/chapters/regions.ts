@@ -11,8 +11,7 @@ const chapter: Chapter = {
   short: "Regions",
   colour: "#5b9bff",
   title: "Every task has an *owner*.",
-  thesis:
-    "Tasks are spawned into regions, and regions nest into a tree. A region closes only when every task in it has finished, its finalizers have run and its obligations are resolved, so nothing outlives the code that started it.",
+  thesis: "Every task is spawned into a region, and regions nest. A region closes only when everything inside it has finished, so nothing outlives the code that started it.",
   sections: [
     ["no-orphans", "No orphans"],
     ["outcome", "Four ways to finish"],
@@ -31,8 +30,7 @@ function noOrphans() {
     id: "no-orphans",
     eyebrow: "Structured concurrency",
     title: "Nothing *outlives* its scope.",
-    kicker:
-      "`tokio::spawn` detaches: the task runs on after the function that started it returns, and nothing waits for it at shutdown. Here a task is spawned through `cx` into the caller's region, and that region can't close until the task is done.",
+    kicker: "`tokio::spawn` detaches: the task outlives its caller and nothing waits for it. Here `cx.spawn` puts it in the caller's region, and the region waits.",
     body: figure({
       name: "orphans",
       todo: "The same producer and consumer, on tokio and on asupersync",
@@ -54,8 +52,7 @@ function outcome() {
     id: "outcome",
     eyebrow: "Outcome",
     title: "Four ways *to finish*.",
-    kicker:
-      "A task ends `Ok`, `Err`, `Cancelled` or `Panicked`, never just \"gone\". The four are ordered by severity, and joins combine results along that order, so the worst thing that happened in a group is what the group reports.",
+    kicker: "A task ends `Ok`, `Err`, `Cancelled` or `Panicked`, never just \"gone\", and a join reports the worst outcome in its group.",
     layout: "split",
     body: figure({
       name: "outcome",
@@ -66,7 +63,7 @@ function outcome() {
             `<li class="rung r-${name.toLowerCase()}"><code>${shape}</code><span>${copy(what)}</span><b title="What the web layer answers">HTTP ${http}</b></li>`,
         )
         .join("")}</ol>`,
-      note: "Joining an `Err` with a `Cancelled` reports `Cancelled`; joining an outcome with itself changes nothing. The web layer answers each with the status on the right. From `src/types/outcome.rs`.",
+      note: "From `src/types/outcome.rs`; the web layer answers each with the status on the right.",
     }),
   });
 }
@@ -79,8 +76,7 @@ function budgets(o: RegionsInput) {
     id: "budgets",
     eyebrow: "Budgets",
     title: "The tighter *deadline wins*.",
-    kicker:
-      "A region can carry a budget: a deadline, a poll quota, a cost quota and a priority. A child's budget meets its parent's, so a task never gets more time than any region above it. The deadline is a timer: it fires when it falls due, not at the next check.",
+    kicker: "Deadlines, poll quotas and priorities ride on regions. A child's budget meets its parent's, so no task ever gets more time than a region above it.",
     body: figure({
       name: "budget",
       kind: "live",
@@ -101,7 +97,7 @@ ${sized({ className: "bud-say", attrs: 'data-out="say" aria-live="polite"' }, BU
   BUDGET_SAY.failed("The engine's worker stopped: a long reason that wraps."),
 ])}
 </div>`,
-      note: "Each run opens an outer and an inner region with `ChildRegionSpec::inherit().with_budget(...)` and gives the task the budget they meet at; the lab runtime advances virtual time to each timer.",
+      note: "Two nested `ChildRegionSpec::inherit().with_budget(…)` regions, run on virtual time.",
     }),
   });
 }

@@ -51,7 +51,7 @@ export interface Chapter {
 }
 
 /** The home page's chapters in order; a chapter's number is its place here. home.ts checks it renders them in this order. */
-export const CHAPTER_ORDER = ["regions", "cancel", "obligations", "lab", "stack", "proof", "start"] as const;
+export const CHAPTER_ORDER = ["regions", "cancel", "obligations", "lab", "actors", "stack", "proof", "start"] as const;
 const numberOf = (c: Chapter) => {
   const i = (CHAPTER_ORDER as readonly string[]).indexOf(c.id);
   if (i < 0) throw Error(`parts: chapter ${c.id} is not in CHAPTER_ORDER`);
@@ -100,12 +100,14 @@ export function figure(o: {
   todo: string;
   kind?: Kind;
   note?: string;
-  /** A footnote built as markup (a key, a strip of facts) rather than a sentence; used instead of `note`. */
+  /** A footnote built as markup (a key, a strip of facts) rather than a sentence; `note`, if given too, goes under it. */
   foot?: string;
   body: string;
   className?: string;
 }) {
-  const foot = o.foot ? `\n<figcaption class="fig-foot rich">${o.foot}</figcaption>` : o.note ? `\n<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : "";
+  // One caption: the key first, when there is one, then the note.
+  const parts = [o.foot ? `<div class="fig-key">${o.foot}</div>` : "", o.note ? `<p class="fig-note">${copy(o.note)}</p>` : ""].filter(Boolean);
+  const foot = parts.length ? `\n<figcaption class="fig-foot">${parts.join("")}</figcaption>` : "";
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
 <header class="fig-head"><p class="todo">${escape(o.todo)}</p>${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</header>
 <div class="fig-body">${o.body}</div>${foot}</figure>`;

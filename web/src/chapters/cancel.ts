@@ -5,8 +5,8 @@ import { cancelKindDocs } from "../facts";
 import { CLOSE_SAY, gantt, protocol } from "../gantt";
 import { escape } from "../layout";
 import { chapterClose, chapterOpen, copy, figure, footItem, range, section, seg, sized, type Chapter } from "../parts";
-import { HERO, RACE, TARGETS, type HeroRun, type RaceRun } from "../scenes";
-import { RACE_SAY, raceLanes } from "../views";
+import { HEDGE, HEDGE_SLOW, HERO, RACE, TARGETS, type HedgeRun, type HeroRun, type RaceRun } from "../scenes";
+import { HEDGE_SAY, RACE_SAY, hedgeChart, hedgeStats, raceLanes } from "../views";
 
 const chapter: Chapter = {
   id: "cancel",
@@ -14,18 +14,19 @@ const chapter: Chapter = {
   short: "Cancellation",
   colour: "#ffb547",
   title: "Cancel is a *protocol*, not a drop.",
-  thesis:
-    "Dropping a future stops it wherever it happened to be. In asupersync a cancel is a request: the task sees it at its next checkpoint, cleans up what it started, and returns. Its region closes once every task has done that and its finalizers have run.",
+  thesis: "Dropping a future stops it mid-step. In asupersync a cancel is a request: the task sees it at its next checkpoint, cleans up what it started, and returns.",
   sections: [
     ["close", "Watch a region close"],
     ["protocol", "The four steps"],
     ["races", "Races drain their losers"],
+    ["hedge", "Hedged requests"],
   ],
 };
 
 export interface CancelInput {
   run: HeroRun;
   race: RaceRun;
+  hedge: HedgeRun;
 }
 
 function close(o: CancelInput) {
@@ -34,8 +35,7 @@ function close(o: CancelInput) {
     id: "close",
     eyebrow: "The protocol, live",
     title: "Watch a region *close*.",
-    kicker:
-      "The same server as at the top of the page, drawn across time. Pick what to cancel and when; the lab runtime runs it and the timeline shows each task get the request, finish its cleanup and resolve what it held, then the region close.",
+    kicker: "Pick what to cancel, and when. Each task gets the request, finishes its cleanup and resolves what it held, and then the region closes.",
     body: figure({
       name: "close",
       kind: "live",
@@ -64,20 +64,21 @@ function steps() {
     ["Finalizing", "finalize", "Finalizers run, masked from further cancels and inside a cleanup budget."],
     ["Completed", "done", "The outcome is published: often `Cancelled(reason)`, but a task that finished its value after acknowledging the cancel can still return it."],
   ];
-  const kinds = cancelKindDocs.map((k) => `<li><code>${k.kind}</code><span>${escape(k.doc)}</span></li>`).join("");
+  // Each kind's doc comment, without the "Cancellation due to" every one of them starts with.
+  const said = (doc: string) => doc.replace(/^Cancellation due to (an? |the )?/i, "").replace(/^./, (c) => c.toUpperCase());
+  const kinds = cancelKindDocs.map((k) => `<li><code>${k.kind}</code><span>${escape(said(k.doc))}</span></li>`).join("");
   return section({
     id: "protocol",
     eyebrow: "TaskState",
     title: "Request, drain, finalize, *complete*.",
-    kicker:
-      "A cancel moves a task through these states, in this order, once. Asking twice changes nothing; a stronger reason replaces a weaker one. Every reason carries one of eleven kinds, so a joiner learns why its task stopped.",
+    kicker: `Every cancelled task walks these states in order, exactly once, carrying one of ${cancelKindDocs.length} reasons, so whoever joins it learns why it stopped.`,
     body: `${figure({
       name: "protocol",
       todo: "The states a cancelled task passes through",
       body: `<ol class="states">${states
         .map(([name, cls, what], i) => `<li class="st st-${cls}"><span class="st-n">${i + 1}</span><code>${name}</code><p>${copy(what)}</p></li>`)
         .join("")}</ol>`,
-      note: "Cancellation is cooperative: a task that never reaches a checkpoint is never forcibly stopped, and it holds up its region's close. The lab runtime's `cancellation_protocol` oracle checks these transitions on every run. From `src/record/task.rs` and `src/types/cancel.rs`.",
+      note: "The lab runtime's `cancellation_protocol` oracle checks these transitions on every run. From `src/record/task.rs` and `src/types/cancel.rs`.",
     })}
 ${figure({
   name: "kinds",
@@ -94,8 +95,7 @@ function races(o: CancelInput) {
     id: "races",
     eyebrow: "Combinators",
     title: "A race *drains* its losers.",
-    kicker:
-      "`tokio::select!` drops the losing futures, and any task they spawned keeps running. Asupersync's race cancels the losers with `RaceLost`, waits for them and for everything they spawned to drain, and only then returns the winner's value. The scoped timeout, quorum, retry and hedge on `Cx` work the same way.",
+    kicker: "`tokio::select!` drops the losers and leaves whatever they spawned running. Asupersync cancels them, waits for them and their children to drain, and only then returns the winner.",
     body: figure({
       name: "race",
       kind: "live",
@@ -116,7 +116,34 @@ ${codebox({ label: "the race, as it ran", source: snippet("race"), lang: "rust",
   });
 }
 
+function hedging(o: CancelInput) {
+  const run = o.hedge;
+  const widest = { ...run, requests: 2000, slow_pct: 15, hedge_ms: 200, hedged: { ...run.hedged, losers_drained: 888 } };
+  return section({
+    id: "hedge",
+    eyebrow: "Tail latency",
+    title: "Hedge the *slow tail*.",
+    kicker: "When a replica stalls, send a backup and take whichever answers first. The slower call isn't abandoned: it is cancelled and drained, so hedging never leaks work.",
+    body: figure({
+      name: "hedge",
+      kind: "live",
+      todo: `${run.requests} requests against replicas that sometimes stall. Choose when to hedge`,
+      className: "fig-hedge",
+      body: `<div class="hg-ctl">${range("after", "Send a backup after", HEDGE.min, HEDGE.max, HEDGE.step, HEDGE.hedge_ms, `${HEDGE.hedge_ms} ms`)}<div><p class="micro" aria-hidden="true">Slow replica calls</p>${seg(
+        "slow",
+        "Share of slow replica calls",
+        HEDGE_SLOW.map((p) => [String(p), `${p}%`]),
+        String(HEDGE.slow_pct),
+      )}</div></div>
+<div class="hg-grid"><div class="hg-plot" data-out="chart" role="img" aria-label="${HEDGE_SAY.label(run)}">${hedgeChart(run)}</div><dl class="hg-stats" data-out="stats">${hedgeStats(run)}</dl></div>
+${sized({ className: "hg-say", attrs: 'data-out="say" aria-live="polite"' }, HEDGE_SAY.done(run, null), [HEDGE_SAY.done(widest, 88.8), HEDGE_SAY.running, HEDGE_SAY.failed("The engine's worker stopped: a long reason that wraps.")])}
+${codebox({ label: "each request, as it ran", source: snippet("hedge"), lang: "rust", copy: false })}`,
+      foot: `<ul class="fkey">${footItem('<i class="sw sw-hbase"></i>', "One call", "Every request waits for its replica, however slow.")}${footItem('<i class="sw sw-hours"></i>', "Hedged", "A backup goes out after the delay; the first answer wins.")}${footItem('<i class="sw sw-cxl"></i>', "Hedge delay", "When the backup goes out. The call that loses is cancelled, cleans up and aborts its lease before the request returns.")}</ul>`,
+    }),
+  });
+}
+
 export const cancel = {
   chapter,
-  render: (o: CancelInput) => [chapterOpen(chapter), close(o), steps(), races(o), chapterClose].join("\n"),
+  render: (o: CancelInput) => [chapterOpen(chapter), close(o), steps(), races(o), hedging(o), chapterClose].join("\n"),
 };

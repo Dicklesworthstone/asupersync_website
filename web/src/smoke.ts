@@ -3,8 +3,9 @@
  * visitor meets it. HTTP first: the pages, the 404, the old site's addresses, the engine's content type, and
  * caching of hashed files (and not of a 404 among them). Then in Chrome: no code box scrolls up and down;
  * the hero replays the build's run to the same trace; every live figure runs the engine when its control is
- * used and shows the result (the budget, the timeline, the race, the leak, the schedule search, the seeds,
- * the supervisor and the RaptorQ decode); no figure fails to start, and nothing logs an error.
+ * used and shows the result (the budget, the timeline, the race, hedging, the leak, the schedule search, the
+ * seeds, the GenServer, the supervisor, the breaker and the RaptorQ decode); no figure fails to start, and
+ * nothing logs an error.
  */
 import { chromium, type Page } from "playwright-core";
 
@@ -104,9 +105,12 @@ const say = (p: Page, name: string, out = "say") => p.locator(`[data-fig="${name
   const runs = await hero.locator('[data-out="runs"]').innerText();
   const fp = await hero.locator('[data-out="fp"]').innerText();
   expect(/Same trace as the build/.test(runs) && fp === recorded, `the hero's rerun reproduces the build's trace (${recorded} → ${fp})`);
-  await hero.locator('[data-seg="target"] button[data-v="none"]').click();
+  await hero.locator('[data-seg="cancel"] button[data-v="none"]').click();
   await page.waitForFunction(() => /Run 2 in this tab/.test(document.querySelector('[data-fig="hero"] [data-out="runs"]')?.textContent ?? ""), null, { timeout: 30000 });
-  expect(/A new trace/.test(await hero.locator('[data-out="runs"]').innerText()), "cancelling nothing gives a new trace");
+  const none = await hero.locator('[data-out="runs"]').innerText();
+  expect(/nothing cancelled/.test(none) && /Run it again/.test(none), `cancelling nothing gives a new trace, every request finishing (${none.slice(0, 80)}…)`);
+  const drawn = await page.evaluate(() => document.querySelector(".hero-field")?.hasAttribute("data-drawn"));
+  expect(drawn === true, "the hero's canvas takes over from the build's still");
 }
 // The budget: an outer deadline of 60 ms cancels the task at 60 ms.
 {
@@ -129,12 +133,21 @@ const say = (p: Page, name: string, out = "say") => p.locator(`[data-fig="${name
   await page.waitForFunction(() => /replica-c won/.test(document.querySelector('[data-fig="race"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
   expect(true, "the race reruns, and the fastest replica wins");
 }
+// Hedging: with more slow replica calls it reruns, and every losing call is still drained.
+{
+  const fig = await figure(page, "hedge");
+  await fig.locator('[data-seg="slow"] button[data-v="15"]').click();
+  await page.waitForFunction(() => /15% of replica calls slow/.test(document.querySelector('[data-fig="hedge"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
+  const text = await say(page, "hedge");
+  expect(/Ran in/.test(text) && /every obligation was resolved/.test(text), `hedging reruns with more slow calls and drains every loser (${text.slice(0, 90)}…)`);
+}
 // The leak: without the abort, the obligation-leak oracle fails.
 {
   const fig = await figure(page, "leak");
   await fig.locator('[data-seg="variant"] button[data-v="leaky"]').click();
   await settled(page, "leak");
-  const failed = await fig.locator('.oracles li[data-ok="false"] code').allInnerTexts();
+  // The list the figure writes, not the hidden copies that keep its room.
+  const failed = await fig.locator('[data-out="oracles"] li[data-ok="false"] code').allInnerTexts();
   expect(failed.includes("obligation_leak"), `the lab catches the forgotten abort (${failed.join(", ")})`);
 }
 // The search: the fix passes every schedule, and the search is exhausted.
@@ -153,6 +166,16 @@ const say = (p: Page, name: string, out = "say") => p.locator(`[data-fig="${name
   await settled(page, "seeds");
   expect((await fig.locator('[data-out="strips"]').innerHTML()) === before, "the same seeds give the same schedules again");
 }
+// The GenServer: with no crash, the first generation answers every call; with six clients, there are eight lanes.
+{
+  const fig = await figure(page, "actors");
+  await fig.locator('[data-seg="crash"] button[data-v="0"]').click();
+  await page.waitForFunction(() => /No crash/.test(document.querySelector('[data-fig="actors"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
+  await fig.locator('[data-seg="clients"] button[data-v="6"]').click();
+  await settled(page, "actors");
+  const lanes = await fig.locator('[data-out="lanes"] li').count();
+  expect(lanes === 8 && /Ran in/.test(await say(page, "actors")), `the GenServer reruns with six clients and no crash (${lanes} lanes)`);
+}
 // The supervisor: one-for-all restarts the sibling too.
 {
   const fig = await figure(page, "supervise");
@@ -160,16 +183,38 @@ const say = (p: Page, name: string, out = "say") => p.locator(`[data-fig="${name
   await settled(page, "supervise");
   expect(/Ran in/.test(await say(page, "supervise")) && (await fig.locator(".gen.cxl").count()) > 0, "one-for-all restarts the steady sibling with the flaky one");
 }
+// The breaker: a shorter outage reruns both, and the breaker still opens and turns calls away.
+{
+  const fig = await figure(page, "breaker");
+  await fig.locator('[data-range="outage"] input').fill("600");
+  await page.waitForFunction(() => /a 600 ms outage/.test(document.querySelector('[data-fig="breaker"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
+  const text = await say(page, "breaker");
+  expect(/opened after/.test(text), `the breaker opens in a shorter outage too (${text.slice(0, 90)}…)`);
+}
+// The home page's RaptorQ figure: the picture is drawn, and a run with less loss rebuilds it.
+{
+  const fig = await figure(page, "raptorq");
+  await fig.locator('[data-range="loss"] input').fill("10");
+  await page.waitForFunction(() => /Rebuilt, byte for byte/.test(document.querySelector('[data-fig="raptorq"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
+  const painted = await page.evaluate(() => {
+    const c = document.querySelector<HTMLCanvasElement>('[data-fig="raptorq"] canvas[data-out="out"]')!;
+    const d = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+    let lit = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i]! + d[i + 1]! + d[i + 2]! > 60) lit++;
+    return lit / (c.width * c.height);
+  });
+  expect(painted > 0.5, `the rebuilt picture is drawn (${Math.round(painted * 100)}% of pixels lit)`);
+}
 const fails = await page.locator(".fig-error").count();
 expect(fails === 0, `no figure on / fails to start (${fails})`);
 await page.close();
 
-// The ATP page's decoder: losing 16 of 24 symbols can't be decoded, and it says so.
+// The ATP page's decoder: losing a fifth of the packets with no repair symbols can't be decoded, and it says so.
 {
   const p = await open("/atp/");
   const fig = await figure(p, "raptorq");
-  await fig.locator('[data-range="drop"] input').fill("16");
-  await p.waitForFunction(() => /Not enough/.test(document.querySelector('[data-fig="raptorq"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
+  await fig.locator('[data-range="repair"] input').fill("0");
+  await p.waitForFunction(() => /Not enough to rebuild/.test(document.querySelector('[data-fig="raptorq"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
   expect(true, "the decoder refuses honestly when too many symbols are lost");
   await p.close();
 }

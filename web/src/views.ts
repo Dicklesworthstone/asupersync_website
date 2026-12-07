@@ -4,8 +4,8 @@
  * same ones, so a figure's markup has the same shape before and after a run. Nothing here may import from
  * the build's own modules (they read the repository from disk).
  */
-import type { BudgetRun, ExploreRun, LeakRun, RaceRun, RaptorqRun, Schedule, SeedsRun, SuperviseRun } from "./scenes";
-import { RAPTORQ, short, shownTime } from "./scenes";
+import type { ActorsRun, BreakerRun, BudgetRun, ExploreRun, HedgeRun, LeakRun, RaceRun, RaptorqRun, Schedule, SeedsRun, SuperviseRun } from "./scenes";
+import { short, shownTime } from "./scenes";
 
 export const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 /** "1 task", "2 tasks". */
@@ -193,13 +193,194 @@ export function generations(run: SuperviseRun) {
     .join("");
 }
 
+/* ---------- Hedging ---------- */
+/** The latency axis: log scale, 2 ms to 1 s. */
+const LAT = { min: 2, max: 1000 };
+const latX = (ms: number) => Math.max(0, Math.min(1, Math.log(Math.max(ms, LAT.min) / LAT.min) / Math.log(LAT.max / LAT.min)));
+const BINS = 48;
+function histogram(latencyNs: number[]) {
+  const bins = new Array<number>(BINS).fill(0);
+  for (const ns of latencyNs) bins[Math.min(BINS - 1, Math.floor(latX(ns / 1e6) * BINS))]!++;
+  return bins;
+}
+const ms0 = (ns: number) => {
+  const m = ns / 1e6;
+  return m >= 100 ? `${Math.round(m)} ms` : `${+m.toFixed(1)} ms`;
+};
+/**
+ * Every request's latency, without hedging and with it, as two histograms on one log axis (counts on a
+ * square-root scale, so the slow tail shows), with each run's p99 and the hedge delay marked.
+ */
+export function hedgeChart(run: HedgeRun) {
+  const a = histogram(run.baseline.latency_ns);
+  const b = histogram(run.hedged.latency_ns);
+  const top = Math.sqrt(Math.max(1, ...a, ...b));
+  const W = 600,
+    H = 200;
+  const y = (c: number) => (H - 4 - (Math.sqrt(c) / top) * (H - 14)).toFixed(1);
+  const step = (bins: number[]) => {
+    let d = `M0,${H}`;
+    bins.forEach((c, i) => {
+      const x0 = ((i / BINS) * W).toFixed(1);
+      const x1 = (((i + 1) / BINS) * W).toFixed(1);
+      d += ` L${x0},${c ? y(c) : H} L${x1},${c ? y(c) : H}`;
+    });
+    return `${d} L${W},${H} Z`;
+  };
+  const mark = (cls: string, ms: number, text: string) => `<i class="hg-mark ${cls}${latX(ms) > 0.62 ? " flip" : ""}" style="--x:${latX(ms).toFixed(4)}"><span>${text}</span></i>`;
+  const ticks = [3, 10, 30, 100, 300].map((t) => `<span style="--x:${latX(t).toFixed(4)}">${t}</span>`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path class="hg-base" d="${step(a)}"/><path class="hg-ours" d="${step(b)}"/></svg>${mark("at", run.hedge_ms, `hedge at ${run.hedge_ms} ms`)}${mark("base", run.baseline.p99 / 1e6, `p99 alone ${ms0(run.baseline.p99)}`)}${mark("ours", run.hedged.p99 / 1e6, `p99 hedged ${ms0(run.hedged.p99)}`)}<div class="hg-axis" aria-hidden="true">${ticks}<em>ms</em></div>`;
+}
+/** The headline numbers beside the chart. */
+export function hedgeStats(run: HedgeRun) {
+  const cut = Math.round((1 - run.hedged.p99 / run.baseline.p99) * 100);
+  return `<div class="hg-big"><dt>p99 latency</dt><dd><s>${ms0(run.baseline.p99)}</s><b>${ms0(run.hedged.p99)}</b></dd><small>${cut > 0 ? `${cut}% lower` : "no change"}</small></div>
+<div><dt>Median</dt><dd>${ms0(run.baseline.p50)} → ${ms0(run.hedged.p50)}</dd></div>
+<div><dt>Backups sent</dt><dd>${run.hedged.hedges}<small>+${run.hedged.extra_load_pct.toFixed(1)}% load</small></dd></div>
+<div><dt>Losers drained</dt><dd>${run.hedged.losers_drained}<small>${run.hedged.obligations.leaked} leaked</small></dd></div>`;
+}
+export const HEDGE_SAY = {
+  done(run: HedgeRun, engineMs: number | null) {
+    const leaks = run.report.oracles.find((o) => o.name === "obligation_leak");
+    const effect = run.hedged.p99 < run.baseline.p99 ? `cut p99 from ${ms0(run.baseline.p99)} to ${ms0(run.hedged.p99)}` : `left p99 at ${ms0(run.hedged.p99)}`;
+    return `<b>${head(engineMs)}:</b> ${run.requests} requests, ${run.slow_pct}% of replica calls slow. A backup after ${run.hedge_ms} ms ${effect}; all ${count(run.hedged.losers_drained, "losing call")} ${run.hedged.losers_drained === 1 ? "was" : "were"} cancelled and drained${leaks?.passed === false ? ", but an obligation leaked" : ", and every obligation was resolved"}.`;
+  },
+  label: (run: HedgeRun) =>
+    `Latency histograms of ${run.requests} requests on a log axis from 2 ms to 1 s, without hedging and with a backup after ${run.hedge_ms} ms: p99 ${ms0(run.baseline.p99)} without, ${ms0(run.hedged.p99)} with.`,
+  running: "Running every request in the lab…",
+  failed: failedSay,
+};
+
+/* ---------- A circuit breaker through an outage ---------- */
+const secs = (ns: number) => (ns >= 1e9 ? `${(ns / 1e9).toFixed(1)} s` : `${Math.round(ns / 1e6)} ms`);
+/**
+ * One run across time: each 50 ms bucket's requests by how they ended (answered, failed after waiting, or
+ * turned away at once by an open breaker), the requests in flight as a line on a scale shared by both runs
+ * (`flightTop`), the outage shaded, and the breaker's state along the top.
+ */
+export function breakerChart(run: BreakerRun, flightTop: number) {
+  const b = run.buckets;
+  const n = b.t_ns.length;
+  const W = 600,
+    H = 120;
+  // The buckets run on past the last arrival to the last call's end.
+  const total = Math.max(run.duration_ms * 1e6, (b.t_ns.at(-1) ?? 0) + 50e6);
+  const x = (ns: number) => ((ns / total) * W).toFixed(1);
+  const top = Math.max(1, ...b.offered.map((o, i) => Math.max(o, b.ok[i]! + b.failed[i]! + b.rejected[i]!)));
+  const bw = W / n;
+  const bars: string[] = [];
+  for (let i = 0; i < n; i++) {
+    let y = H;
+    for (const [cls, v] of [
+      ["bk-ok", b.ok[i]!],
+      ["bk-fail", b.failed[i]!],
+      ["bk-fast", b.rejected[i]!],
+    ] as const) {
+      if (!v) continue;
+      const h = (v / top) * (H - 8);
+      y -= h;
+      bars.push(`<rect class="${cls}" x="${(i * bw + 0.6).toFixed(1)}" y="${y.toFixed(1)}" width="${(bw - 1.2).toFixed(1)}" height="${h.toFixed(1)}"/>`);
+    }
+  }
+  const line = b.in_flight.map((v, i) => `${((i + 0.5) * bw).toFixed(1)},${(H - (v / Math.max(1, flightTop)) * (H - 8)).toFixed(1)}`).join(" L");
+  const o0 = run.outage_start_ms * 1e6;
+  const o1 = o0 + run.outage_ms * 1e6;
+  const band = run.breaker
+    ? run.states
+        .map((s, i) => {
+          const end = run.states[i + 1]?.t ?? total;
+          return `<i class="bk-st ${s.state}" style="--a:${(s.t / total).toFixed(4)};--w:${((end - s.t) / total).toFixed(4)}"></i>`;
+        })
+        .join("")
+    : "";
+  // Half seconds are marked `h`: a narrow screen keeps only the whole ones.
+  const ticks = Array.from({ length: Math.floor(total / 5e8) + 1 }, (_, i) => i * 0.5)
+    .map((s) => `<span${Number.isInteger(s) ? "" : ' class="h"'} style="--x:${((s * 1e9) / total).toFixed(4)}">${s} s</span>`)
+    .join("");
+  return `<div class="bk-band" aria-hidden="true">${band}</div><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><rect class="bk-down" x="${x(o0)}" y="0" width="${(Number(x(o1)) - Number(x(o0))).toFixed(1)}" height="${H}"/>${bars.join("")}<path class="bk-flight" d="M${line}"/></svg><div class="bk-axis" aria-hidden="true">${ticks}</div>`;
+}
+export function breakerStats(run: BreakerRun) {
+  const t = run.totals;
+  return `<div><dt>Waited on a dead service</dt><dd class="${run.breaker ? "good" : "bad"}">${secs(t.time_waiting_on_failures_ns)}</dd></div><div><dt>Failed after waiting</dt><dd>${t.failed}</dd></div><div><dt>Turned away at once</dt><dd>${t.rejected}</dd></div>`;
+}
+export const BREAKER_SAY = {
+  done(off: BreakerRun, on: BreakerRun, engineMs: number | null) {
+    const opened = on.states.find((s) => s.state === "open");
+    const closedAgain = on.states.filter((s) => s.state === "closed").at(-1);
+    const back = opened && closedAgain && closedAgain.t > opened.t ? `, and closed again ${secs(closedAgain.t - (on.outage_start_ms + on.outage_ms) * 1e6)} after the service came back` : "";
+    return `<b>${head(engineMs)}:</b> a ${secs(on.outage_ms * 1e6)} outage. Without a breaker, callers waited ${secs(off.totals.time_waiting_on_failures_ns)} in all on calls that failed. The breaker ${
+      opened ? `opened after ${count(on.threshold, "failure")}` : "never opened"
+    }, turned ${count(on.totals.rejected, "request")} away at once${back}; waiting fell to ${secs(on.totals.time_waiting_on_failures_ns)}.`;
+  },
+  running: "Running both in the lab…",
+  failed: failedSay,
+};
+
+/* ---------- A GenServer, its callers, a crash and a restart ---------- */
+/**
+ * A sequence chart across virtual time: one row per lane (the server, each client, the monitor), each message a
+ * line from its sender's row when sent to its receiver's row when handled; the server's generations as bars on
+ * its row. The SVG stretches to the box; lines keep their width, and a message's ends are round dots drawn as
+ * zero-length lines, which stay round however the box is stretched.
+ */
+export function actorsChart(run: ActorsRun) {
+  const W = 1000;
+  const lanes = run.lanes.length;
+  const H = lanes * 40;
+  const total = Math.max(1, ...run.messages.map((m) => m.done ?? m.handled ?? m.sent), ...run.generations.map((g) => g.end ?? 0)) * 1.02;
+  const x = (t: number) => ((t / total) * W).toFixed(1);
+  const y = (lane: number) => (lane * 40 + 20).toFixed(1);
+  const rows = run.lanes.map((_, i) => `<line class="ac-lane" x1="0" x2="${W}" y1="${y(i)}" y2="${y(i)}"/>`).join("");
+  const server = run.lanes.indexOf("ledger");
+  const gens = run.generations
+    .map((g) => `<line class="ac-gen g${g.gen % 2}" x1="${x(g.start)}" x2="${x(g.end ?? total)}" y1="${y(server)}" y2="${y(server)}"/>`)
+    .join("");
+  const msgs = run.messages
+    .map((m) => {
+      const end = m.handled ?? m.done ?? m.sent;
+      const cls = `ac-m ${m.kind}${m.ok ? "" : " bad"}`;
+      // A crash is marked where the generation ended; a restart where the next one started.
+      if (m.kind === "crash" || m.kind === "restart") {
+        const at = m.kind === "restart" ? (m.handled ?? m.sent) : m.sent;
+        return `<line class="${cls} mark" x1="${x(at)}" x2="${x(at)}" y1="${(Number(y(m.from)) - 15).toFixed(1)}" y2="${(Number(y(m.from)) + 15).toFixed(1)}"><title>${esc(m.label)}</title></line>`;
+      }
+      return `<line class="${cls}" x1="${x(m.sent)}" y1="${y(m.from)}" x2="${x(end)}" y2="${y(m.to)}"><title>${esc(m.label)}</title></line><line class="ac-dot ${m.kind}${m.ok ? "" : " bad"}" x1="${x(end)}" x2="${x(end)}" y1="${y(m.to)}" y2="${y(m.to)}"/>`;
+    })
+    .join("");
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">${rows}${gens}${msgs}</svg>`;
+}
+/** The lane names, beside the chart's rows. */
+export const actorsLanes = (run: ActorsRun) => run.lanes.map((l) => `<li>${esc(l)}</li>`).join("");
+export function actorsStats(run: ActorsRun) {
+  const t = run.totals;
+  return `<div><dt>Calls answered</dt><dd>${t.calls_ok}<small>every one</small></dd></div><div><dt>Caught by the crash</dt><dd>${t.calls_failed}<small>${t.calls_failed ? "each retried" : "no crash"}</small></dd></div><div><dt>Restarts · DOWN</dt><dd>${t.restarts} · ${t.downs}</dd></div><div><dt>Replies owed</dt><dd>${t.committed} ✓ · ${t.aborted} ✕<small>${t.leaked} leaked</small></dd></div>`;
+}
+export const ACTORS_SAY = {
+  done(run: ActorsRun, engineMs: number | null) {
+    const t = run.totals;
+    const g2 = run.generations[1];
+    const crash =
+      t.restarts > 0
+        ? `The ledger crashed on call ${run.crash_at}: the monitor got a DOWN, the supervisor started a new generation${g2 ? ` at ${shownTime(g2.start)}` : ""}, and the ${count(t.calls_failed, "call")} caught by the crash got an error instead of a hang and ${t.calls_failed === 1 ? "was" : "were"} retried. `
+        : "No crash: the first generation answered every call. ";
+    return `<b>${head(engineMs)}:</b> ${count(run.clients, "client")}, ${count(t.calls_ok, "call")} and ${count(t.casts, "cast")}. ${crash}Every call was answered in the end; every reply owed was sent or aborted, ${t.leaked === 0 ? "none leaked" : `${t.leaked} leaked`}.`;
+  },
+  label: (run: ActorsRun) => `A sequence chart of ${run.messages.length} messages between a GenServer, its clients and a monitor, across virtual time.`,
+  running: "Running the actors in the lab…",
+  failed: failedSay,
+};
+
 /* ---------- RaptorQ ---------- */
+/** The source symbols lost on the way: the bands missing from what arrived. */
+const lostSource = (run: RaptorqRun) => run.dropped.filter((esi) => esi < run.k).length;
 export const RAPTORQ_SAY = {
   verdict(run: RaptorqRun) {
     return run.recovered
-      ? `<b class="ok">Recovered.</b> ${run.received} of ${count(run.sent, "symbol")} arrived; the decoder reached full rank (${run.rank.rank} of ${run.rank.columns}) and rebuilt all ${RAPTORQ.bytes / 1024} KiB, byte for byte.`
-      : `<b class="bad">Not enough.</b> ${run.received} of ${count(run.sent, "symbol")} arrived; rank ${run.rank.rank} of ${run.rank.columns}, ${run.rank.deficit} short. The decoder says so instead of guessing: <code>${esc(run.detail.split("{")[0]!.trim())}</code>.`;
+      ? `<b class="ok">Rebuilt, byte for byte.</b> ${run.sent - run.received} of ${run.sent} packets lost; from the ${run.received} that arrived, the decoder reached full rank (${run.rank.rank} of ${run.rank.columns}) and returned all ${run.bytes.toLocaleString("en-US")} bytes in ${took(run.decode_ms)}.`
+      : `<b class="bad">Not enough to rebuild.</b> ${run.received} of ${run.sent} packets arrived: rank ${run.rank.rank} of ${run.rank.columns}, ${run.rank.deficit} short. The decoder says so instead of guessing; send more repair symbols.`;
   },
+  inCap: (run: RaptorqRun) => `${run.k - lostSource(run)}/${run.k} source + ${run.received - (run.k - lostSource(run))} repair`,
+  outCap: (run: RaptorqRun) => (run.recovered ? "Every byte, as sent" : `${count(lostSource(run), "band")} missing`),
   gridLabel: (run: RaptorqRun) =>
     `${count(run.sent, "symbol")} sent, ${run.k} source and ${run.sent - run.k} repair; ${run.dropped.length} lost on the way`,
   running: "Encoding, dropping and decoding…",

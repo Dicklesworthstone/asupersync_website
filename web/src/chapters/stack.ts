@@ -1,9 +1,12 @@
 /** Chapter 5: the whole stack, first-party: what's inside, how far each part has come, and supervision. */
+import { bondDiagram, fountainFigure } from "../atp";
+import { codebox } from "../code";
+import { snippet } from "../engine-code";
 import * as facts from "../facts";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, copy, figure, footItem, icon, section, seg, sized, type Chapter } from "../parts";
-import { SUPERVISE, type SuperviseRun } from "../scenes";
-import { SUPERVISE_SAY, generations } from "../views";
+import { chapterClose, chapterOpen, copy, figure, footItem, icon, range, section, sized, type Chapter } from "../parts";
+import { BREAKER, type BreakerRun, type RaptorqRun } from "../scenes";
+import { BREAKER_SAY, breakerChart, breakerStats } from "../views";
 
 const chapter: Chapter = {
   id: "stack",
@@ -11,19 +14,24 @@ const chapter: Chapter = {
   short: "Stack",
   colour: "#4fd6ff",
   title: "A whole runtime, *built in*.",
-  thesis:
-    "Networking, HTTP/1.1, HTTP/2 and HTTP/3, gRPC, WebSockets, TLS, databases, messaging, telemetry and OTP-style supervision, all written against the same `Cx`, regions and cancel protocol. There is no tokio in the default build.",
+  thesis: "HTTP/1.1 to HTTP/3, gRPC, WebSockets, TLS, databases, telemetry, fountain codes and a remote runtime, all on the same `Cx`, regions and cancel protocol. No tokio in the default build.",
   sections: [
     ["inside", "What's inside"],
     ["protocols", "Protocols"],
-    ["coverage", "Where each part stands"],
-    ["supervision", "Supervision trees"],
+    ["resilience", "Circuit breakers"],
+    ["fountain-codes", "Fountain codes"],
+    ["distributed", "Across machines"],
+    ["coverage", "The whole ecosystem"],
   ],
 };
 
 export interface StackInput {
-  /** The run the figure opens on, the one-for-all run, and every run its controls can ask for (for room). */
-  supervise: { one_for_one: SuperviseRun; one_for_all: SuperviseRun; room: SuperviseRun[] };
+  /** The same outage without a breaker and with one. */
+  breaker: { off: BreakerRun; on: BreakerRun };
+  /** The RaptorQ figure's recorded run, where its picture is served, and the release the engine runs. */
+  raptorq: RaptorqRun;
+  payloadUrl: string;
+  engineRelease: string;
 }
 
 /* ---------- What's inside: src/ as a map ---------- */
@@ -131,97 +139,128 @@ function inside() {
     id: "inside",
     eyebrow: "One crate, first-party",
     title: "What's *inside*.",
-    kicker: `The \`asupersync\` crate's \`src/\`, ${facts.fmt(total)} lines across ${shown.length} modules (test harness modules left out), drawn to scale. Each part speaks \`Cx\` and lives in a region, so cancel and shutdown reach the HTTP handler and the database call the same way.`,
+    kicker: `The crate's \`src/\`: ${facts.fmt(total)} lines across ${shown.length} modules, drawn to scale. Every part speaks \`Cx\`, so a cancel reaches the HTTP handler and the database call alike.`,
     body: figure({
       name: "inside",
       kind: "record",
       todo: "Every module of the crate, by lines of code",
       className: "fig-inside",
       body: `<ol class="tmap" aria-label="Modules of the crate by size">${cells}</ol><ul class="tm-key">${legend}</ul>`,
-      note: `Read from the repository when this page was built (${facts.head}, ${facts.headDate}), counting each module's source files and leaving out files of tests. Around it: ${facts.published} crates on crates.io, ${facts.examples} examples, ${facts.features} cargo features and ${facts.errorCodes} documented error codes.`,
+      note: `Counted at ${facts.head} (${facts.headDate}), tests left out. Around it: ${facts.published} crates on crates.io, ${facts.examples} examples, ${facts.features} cargo features and ${facts.errorCodes} documented error codes.`,
     }),
   });
 }
 
 /* ---------- Protocols ---------- */
 function protocols() {
-  const cards: [string, string, string][] = [
-    ["HTTP/1.1 and HTTP/2", `One listener speaks both, chosen by ALPN or preface. The native HTTP/2 listener passed all ${facts.h2spec.total} cases of h2spec ${facts.h2spec.version} in strict mode. The client adds CONNECT proxy tunnels and gzip and Brotli decoding.`, "Built in"],
-    ["QUIC and HTTP/3", "A native QUIC stack, with no quinn: every RFC 9000 frame type, key updates, Retry integrity. An HTTP/3 listener serves authenticated peers over real UDP, and 0.7 adds CONNECT tunnels on the client.", "Feature-gated"],
-    ["gRPC", "All four call shapes, health, reflection, gRPC-Web and load balancing over endpoint sets. Since 0.7 each unary call runs in its own child region and drains before it answers.", "Built in"],
-    ["WebSocket", "RFC 6455 over HTTP/1.1, and over HTTP/2 with RFC 8441, with permessage-deflate. A connection belongs to the handler's region and closes with it.", "Built in"],
-    ["Databases", "PostgreSQL over its wire protocol: SCRAM-SHA-256-PLUS, COPY, LISTEN/NOTIFY, and logical replication with streamed pgoutput. MySQL and SQLite beside it. Each cancels in the backend's own way: CancelRequest, KILL, interrupt.", "Feature-gated"],
-    ["Telemetry", "Native OTLP export of metrics, traces and logs over gRPC or HTTP, with bounded queues and W3C trace-context propagation through web middleware and gRPC interceptors.", "Built in"],
-    ["TLS", "rustls underneath, with the crypto provider selectable: `tls-ring`, or `tls-core` with no ring at all.", "Feature-gated"],
-    ["Messaging", "Redis and NATS with JetStream, written against `Cx`, and a Kafka client over librdkafka. The project rates messaging early.", "In progress"],
+  const cards: [name: string, what: string, badge: string][] = [
+    ["HTTP/1.1 and HTTP/2", "One listener speaks both, chosen by ALPN or preface, with CONNECT tunnels and gzip and Brotli on the client.", `h2spec ${facts.h2spec.passed}/${facts.h2spec.total}`],
+    ["QUIC and HTTP/3", "A native QUIC stack, no quinn: every RFC 9000 frame type, key updates and Retry integrity, with HTTP/3 over real UDP.", "RFC 9000 · 9114"],
+    ["gRPC", "All four call shapes, health, reflection, gRPC-Web and load balancing. Each unary call runs in its own region and drains before it answers.", "Unary to bidi · gRPC-Web"],
+    ["WebSocket", "Over HTTP/1.1 and over HTTP/2, with permessage-deflate. A connection belongs to its handler's region and closes with it.", "RFC 6455 · 8441"],
+    ["Databases", "PostgreSQL on its wire protocol with COPY, LISTEN/NOTIFY and logical replication; MySQL and SQLite beside it. Each cancels the backend's own way.", "Postgres · MySQL · SQLite"],
+    ["Telemetry", "Native OTLP metrics, traces and logs over gRPC or HTTP, with W3C trace context through middleware and interceptors.", "OTLP"],
+    ["TLS", "rustls underneath, with the crypto provider yours to pick: `tls-ring`, or `tls-core` with no ring at all.", "TLS 1.3"],
+    ["Messaging", "Redis and NATS with JetStream in pure Rust, and Kafka on rdkafka, each call taking `&Cx` like everything else in the box.", "Redis · NATS · Kafka"],
   ];
   return section({
     id: "protocols",
     eyebrow: "Protocols",
     title: "The wire, *first-party*.",
-    kicker:
-      "The protocol stack is written for this runtime rather than adapted to it. A handler runs in a region, and what it starts there (a body stream, a query, an outgoing call) is cancelled and drained through the same protocol as any other task when the region closes.",
+    kicker: "Written for this runtime, not adapted to it: a handler's body stream, query or outgoing call lives in its region, and is cancelled and drained with it.",
     body: `<ul class="protos">${cards
-      .map(([name, what, status]) => `<li class="reveal"><h4>${escape(name)}</h4><p>${copy(what)}</p><span class="pstat" data-st="${status.split(" ")[0]!.toLowerCase()}">${escape(status)}</span></li>`)
-      .join("")}</ul>
-<a class="atp-card reveal" href="/atp/"><span class="micro">Also in the box</span><b>ATP: file transfer over RaptorQ fountain codes</b><span>Verified, resumable transfers over TCP, QUIC or RaptorQ-over-UDP, with the measurements against rsync, wins and losses.</span><i>${icon("right")}</i></a>`,
+      .map(([name, what, badge]) => `<li class="reveal"><h4>${escape(name)}</h4><p>${copy(what)}</p><span class="pstat">${escape(badge)}</span></li>`)
+      .join("")}</ul>`,
   });
 }
 
-/* ---------- Coverage ---------- */
+/* ---------- Coverage: the tokio ecosystem, in the box ---------- */
 function coverage() {
-  const tone = (m: string) => (/mature/i.test(m) ? "mature" : /active/i.test(m) ? "active" : /early/i.test(m) ? "early" : "na");
+  const crates = new Set(facts.coverage.flatMap((r) => r.tokio));
   const rows = facts.coverage
     .map(
       (r) =>
-        `<li><span class="cv-area">${escape(r.area)}</span><code class="cv-tokio">${escape(r.tokio)}</code><span class="cv-status">${escape(r.status)}</span><span class="cv-mat" data-m="${tone(r.maturity)}">${escape(r.maturity)}</span></li>`,
+        `<li><span class="cv-area">${escape(r.area)}${r.gated ? '<i class="cv-gate" title="Behind a cargo feature">feature</i>' : ""}</span><span class="cv-from">${
+          r.tokio.map((t) => `<code>${escape(t)}</code>`).join("") || `<em>${escape(r.instead)}</em>`
+        }</span><span class="cv-arrow" aria-hidden="true">${icon("right")}</span><code class="cv-to">${escape(r.surface)}</code></li>`,
     )
     .join("");
   return section({
     id: "coverage",
     eyebrow: "Ecosystem map",
-    title: "Where each part *stands*.",
-    kicker:
-      "The project's own map from the tokio ecosystem to its modules, with the maturity it claims for each. It is about capability coverage, not drop-in compatibility: the model, with `Cx`, regions and explicit cancellation, is different on purpose.",
+    title: "One dependency, *the whole stack*.",
+    kicker: `The ${facts.coverage.length} areas of the tokio ecosystem asupersync covers in the box, and the module that does it. Every one of them speaks \`Cx\`, so a cancel reaches all the way down.`,
     body: figure({
       name: "coverage",
       kind: "record",
-      todo: "Each area of the tokio ecosystem, and asupersync's answer",
+      todo: `${crates.size} crate families you'd otherwise assemble, and where each lives instead`,
       className: "fig-coverage",
-      body: `<div class="cv-head" aria-hidden="true"><span>Area</span><span>Typical tokio crates</span><span>Status</span><span>Maturity</span></div><ul class="cv">${rows}</ul>`,
-      note: `From the "Tokio Ecosystem Coverage Map" in the ${facts.release.tag} README. Crates that need tokio's runtime itself stay behind an explicit boundary; \`asupersync-tokio-compat\` adapts hyper, tower and tokio-io traits, not the runtime.`,
+      body: `<div class="cv-head" aria-hidden="true"><span>Area</span><span>On tokio, you add</span><span></span><span>In asupersync</span></div><ul class="cv">${rows}</ul>`,
+      note: `From the "Tokio Ecosystem Coverage Map" in the ${facts.release.tag} README. \`asupersync-tokio-compat\` adapts hyper, tower and tokio-io traits for the crates you keep.`,
     }),
   });
 }
 
-/* ---------- Supervision ---------- */
-function supervision(o: StackInput) {
-  const run = o.supervise.one_for_one;
+/* ---------- Resilience: a circuit breaker through an outage ---------- */
+function resilience(o: StackInput) {
+  const { off, on } = o.breaker;
+  const top = Math.max(...off.buckets.in_flight, ...on.buckets.in_flight);
+  const run = (which: "off" | "on", r: typeof off, name: string) =>
+    `<div class="bk-run ${which}"><p class="bk-name">${name}</p><div class="bk-chart" data-out="${which}-chart">${breakerChart(r, top)}</div><dl class="bk-stats" data-out="${which}-stats">${breakerStats(r)}</dl></div>`;
   return section({
-    id: "supervision",
-    eyebrow: "Spork, OTP-style",
-    title: "Supervisors that *really restart*.",
-    kicker:
-      "GenServers, actors, links and monitors, with supervision trees on top: one-for-one, one-for-all or rest-for-one, with restart limits and backoff. A restart drains the affected children in reverse order before starting them again, and a `GenServer` call's reply is an obligation, so a forgotten reply is caught too.",
+    id: "resilience",
+    eyebrow: "Resilience",
+    title: "Fail fast, *recover on its own*.",
+    kicker: `A downstream service goes dark for a second. ${on.rps} requests a second keep coming. With asupersync's \`CircuitBreaker\` in the path, callers stop waiting on a dead service, and traffic returns by itself when it comes back.`,
     body: figure({
-      name: "supervise",
+      name: "breaker",
       kind: "live",
-      todo: "A flaky child fails; pick the policy",
-      className: "fig-supervise",
-      body: `<div class="sv-ctl">${seg("policy", "Policy", [["one_for_one", "One for one"], ["one_for_all", "One for all"]], SUPERVISE.policy)}${seg("failures", "Failures", [["1", "1 failure"], ["2", "2"], ["5", "5"]], String(SUPERVISE.failures))}</div>
-<ol class="sv" data-out="rows">${generations(run)}</ol>
-${sized({ className: "sv-say", attrs: 'data-out="say" aria-live="polite"' }, SUPERVISE_SAY.done(run, null), [
-  ...o.supervise.room.map((r) => SUPERVISE_SAY.done(r, 88.8)),
-  SUPERVISE_SAY.running,
-  SUPERVISE_SAY.failed("The engine's worker stopped: a long reason that wraps."),
-])}`,
-      foot: `<ul class="fkey">${footItem('<i class="sw sw-gok"></i>', "Ran to the end", "A generation that finished its work.")}${footItem('<i class="sw sw-gfail"></i>', "Failed", "Returned an error; the supervisor restarts it after a 50 ms backoff, up to 3 times in 60 s.")}${footItem('<i class="sw sw-gcxl"></i>', "Restarted with it", "Under one-for-all, a sibling cancelled and drained so the group restarts together.")}</ul>`,
-      note: "A `ManagedSupervisor` from `SupervisorBuilder`, in virtual time. Children here fail by returning `Err`; WebAssembly builds abort on panic, so this page can't show a panicking child, though the native runtime restarts those the same way.",
+      todo: "The same outage, without a breaker and with one. Set how long it lasts",
+      className: "fig-breaker",
+      body: `<div class="bk-ctl">${range("outage", "Outage", BREAKER.min, BREAKER.max, BREAKER.step, BREAKER.outage_ms, `${(BREAKER.outage_ms / 1000).toFixed(1)} s`)}</div>
+<div class="bk-runs">${run("off", off, "Without a breaker")}${run("on", on, "With <code>CircuitBreaker</code>")}</div>
+${sized({ className: "bk-say", attrs: 'data-out="say" aria-live="polite"' }, BREAKER_SAY.done(off, on, null), [
+  BREAKER_SAY.done({ ...off, totals: { ...off.totals, time_waiting_on_failures_ns: 888.8e9 } }, { ...on, outage_ms: BREAKER.max, threshold: 88, totals: { ...on.totals, rejected: 8888, time_waiting_on_failures_ns: 88.8e9 } }, 88.8),
+  BREAKER_SAY.running,
+  BREAKER_SAY.failed("The engine's worker stopped: a long reason that wraps."),
+])}
+${codebox({ label: "each request, as it ran", source: snippet("breaker"), lang: "rust", copy: false })}`,
+      foot: `<ul class="fkey">${footItem('<i class="sw sw-bok"></i>', "Answered", "The service replied.")}${footItem('<i class="sw sw-bfail"></i>', "Failed after waiting", "The caller waited out the timeout on a dead service.")}${footItem('<i class="sw sw-bfast"></i>', "Turned away at once", "The open breaker failed the call immediately.")}${footItem('<i class="sw sw-bflight"></i>', "In flight", "Calls waiting at that moment.")}${footItem('<i class="sw sw-bopen"></i>', "Breaker open", "Above the second run: closed, open, or half-open while a probe tests the service.")}</ul>`,
     }),
+  });
+}
+
+/* ---------- Fountain codes: a picture through a lossy link ---------- */
+function fountain(o: StackInput) {
+  return section({
+    id: "fountain-codes",
+    eyebrow: "RaptorQ, RFC 6330",
+    title: "Lose packets, *keep every byte*.",
+    kicker: "asupersync carries its own RaptorQ fountain codec: any K symbols and a couple of spares rebuild the data, so a lost packet needs no resend. Send a picture through it, or one of your own.",
+    body: `${fountainFigure(o.raptorq, o.engineRelease, o.payloadUrl)}<a class="atp-card reveal" href="/atp/"><span class="micro">Built on it</span><b>ATP: file transfer over RaptorQ fountain codes</b><span>Verified, resumable transfers over TCP, QUIC or RaptorQ-over-UDP, from many donors at once.</span><i>${icon("right")}</i></a>`,
+  });
+}
+
+/* ---------- Beyond one machine ---------- */
+function distributed() {
+  const cards: [name: string, what: string, badge: string][] = [
+    ["Remote runtime", "Run a computation on another node over TCP with mutual TLS: certificate-pinned peers, explicit grants, and exposure beyond loopback only by explicit policy. Remote work needs the `REMOTE` capability on `Cx`.", "mTLS"],
+    ["Leases, idempotency, sagas", "The remote protocol carries capabilities, leases, idempotency keys and saga contracts, so a retry or a partial failure has a defined meaning.", "protocol"],
+    ["Snapshots on RaptorQ", "Region state encoded into fountain-code symbols, spread across replicas by consistent hashing, and recovered from any quorum of them.", "quorum recovery"],
+    ["ATP, many donors", "`atp bond-pull` pulls one file from several machines at once. Each sprays its own slice of symbols; when one dies, the survivors take over its share.", "bonded"],
+  ];
+  return section({
+    id: "distributed",
+    eyebrow: "Beyond one machine",
+    title: "The same rules, *across machines*.",
+    kicker: "Explicit ownership, explicit cancellation and deterministic state carry over the network: remote work is owned, cancellable and accounted for like any local task.",
+    body: `<ul class="protos dist">${cards
+      .map(([name, what, badge]) => `<li class="reveal"><h4>${escape(name)}</h4><p>${copy(what)}</p><span class="pstat">${escape(badge)}</span></li>`)
+      .join("")}</ul>${bondDiagram()}`,
   });
 }
 
 export const stack = {
   chapter,
-  render: (o: StackInput) => [chapterOpen(chapter), inside(), protocols(), coverage(), supervision(o), chapterClose].join("\n"),
+  render: (o: StackInput) => [chapterOpen(chapter), inside(), protocols(), resilience(o), fountain(o), distributed(), coverage(), chapterClose].join("\n"),
 };
