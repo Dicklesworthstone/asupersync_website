@@ -78,10 +78,14 @@ const LEGACY = {
   code: "first", roadmap: "stack", flywheel: "regions", overview: "regions", "core-types": "outcome",
   "formal-semantics": "model", "eprocess-monitoring": "oracles", timeline: "stack", "more-examples": "lab-test",
   faq: "good-to-know", problem: "fountain", protocol: "protocol", adaptive: "tool", benchmarks: "measured",
-  bonding: "tool", security: "tool", agents: "tool",
+  bonding: "tool", security: "tool", agents: "tool", "fountain-codes": "protocols", "main-content": "main",
 };
 {
-  const id = decodeURIComponent(location.hash.slice(1));
+  // A malformed fragment ("%E0%A4%A") can't be decoded; it is simply not one of the old names.
+  let id = "";
+  try {
+    id = decodeURIComponent(location.hash.slice(1));
+  } catch {}
   if (id && !document.getElementById(id)) {
     // On the guide, the old getting-started's "features" is the install section.
     const page = location.pathname;
