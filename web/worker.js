@@ -63,7 +63,9 @@ export default {
     }
     const path = url.pathname.replace(/\/+$/, "") || "/";
     if (path === "/spec-explorer") {
-      const file = DOCS[url.searchParams.get("doc") ?? ""];
+      // An own key only: `?doc=constructor` must not find Object.prototype's.
+      const doc = url.searchParams.get("doc") ?? "";
+      const file = Object.hasOwn(DOCS, doc) ? DOCS[doc] : undefined;
       return Response.redirect(file ? docUrl(file) : `${REPO}/tree/main/docs`, 301);
     }
     if (path.startsWith("/spec-docs/")) {

@@ -96,8 +96,9 @@ const say = (p: Page, name: string, out = "say") => p.locator(`[data-fig="${name
 // The hero: Run again with the inputs the build used reproduces the recorded trace, bit for bit.
 {
   const hero = await figure(page, "hero");
-  const recorded = await hero.locator('[data-out="fp"]').innerText();
+  // The hash the build wrote shows again once the recorded run has played (it reads as dots while it plays).
   await page.waitForFunction(() => document.querySelector('[data-fig="hero"]')?.hasAttribute("data-played"), null, { timeout: 15000 });
+  const recorded = await hero.locator('[data-out="fp"]').innerText();
   await hero.locator("[data-again]").click();
   await page.waitForFunction(() => /Run 1 in this tab/.test(document.querySelector('[data-fig="hero"] [data-out="runs"]')?.textContent ?? ""), null, { timeout: 30000 });
   const runs = await hero.locator('[data-out="runs"]').innerText();

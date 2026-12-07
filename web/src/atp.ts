@@ -9,6 +9,8 @@ import { RAPTORQ_SAY, symbolGrid } from "./views";
 export interface AtpInput {
   raptorq: RaptorqRun;
   engineBytes: number;
+  /** The asupersync release the engine was built from. */
+  engineRelease: string;
 }
 
 function fountain(o: AtpInput) {
@@ -34,7 +36,7 @@ ${sized({ className: "rq-say", attrs: 'data-out="say" aria-live="polite"' }, RAP
   RAPTORQ_SAY.failed("The engine's worker stopped: a long reason that wraps."),
 ])}`,
       foot: `<ul class="fkey">${footItem('<i class="sw sw-src"></i>', "Source", "The file itself, cut into symbols.")}${footItem('<i class="sw sw-rep"></i>', "Repair", "Made from the source; any of them can stand in for any lost one.")}${footItem('<i class="sw sw-lost"></i>', "Lost", "Dropped on the way, chosen by a seeded generator.")}</ul>`,
-      note: `\`SystematicEncoder\` and \`InactivationDecoder\` from asupersync ${facts.release.tag}, compiled to WebAssembly. Decoding can fail at exactly K symbols about one time in a hundred; a couple more make it vanishingly rare.`,
+      note: `\`SystematicEncoder\` and \`InactivationDecoder\` from asupersync ${o.engineRelease}, compiled to WebAssembly. Decoding can fail at exactly K symbols about one time in a hundred; a couple more make it vanishingly rare.`,
     }),
   });
 }

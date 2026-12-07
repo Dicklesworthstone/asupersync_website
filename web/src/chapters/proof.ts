@@ -40,12 +40,14 @@ function model() {
     id: "model",
     eyebrow: "Lean 4",
     title: "The rules, *machine-checked*.",
-    kicker: `The runtime's small-step semantics are written down in Lean ${facts.leanVersion}: regions, tasks, obligations and every transition between them. ${facts.leanTheorems} theorems, none left as \`sorry\`, prove six invariants of that model.`,
+    kicker: `The runtime's small-step semantics are written down in Lean ${facts.leanVersion}: regions, tasks, obligations and every transition between them. The model holds ${facts.leanTheorems} theorems${
+      facts.leanSorry === 0 ? ", none left as `sorry`" : ` (${facts.leanSorry} \`sorry\` still open)`
+    }, and the project's inventory links each of its ${facts.leanInvariants.length} invariants to the theorems that prove it.`,
     layout: "split",
     body: figure({
       name: "lean",
       kind: "record",
-      todo: "The six invariants, by the theorems linked to each",
+      todo: `The ${facts.leanInvariants.length} invariants, by the theorems linked to each`,
       className: "fig-lean",
       body: `<ol class="lv">${rows}</ol>`,
       note: `This is a proof about the model, not about the Rust code: the runtime is checked against the same rules by the lab's oracles and by tests, not by refinement proof. Some of the theorems are known to be weak, and the project tracks them. Read from \`formal/lean/\` when this page was built.`,
@@ -55,7 +57,7 @@ function model() {
 
 function conformance() {
   const items: [string, string, string][] = [
-    [`${facts.fmt(facts.tla.states)}`, "distinct states", `TLC model-checked the TLA+ specification of tasks, regions and obligations: ${facts.tla.violations} violations of ${facts.tla.invariants.length} invariants (${facts.tla.invariants.join(", ")}). A bounded run, two tasks and two regions.`],
+    [`${facts.fmt(facts.tla.states)}`, "distinct states", `TLC model-checked the TLA+ specification of tasks, regions and obligations: ${facts.tla.violations} violations of ${facts.tla.invariants.length} invariants (${facts.tla.invariants.join(", ")}). Safety only, in a bounded model: ${facts.tla.bound.tasks} tasks, ${facts.tla.bound.regions} regions, ${facts.tla.bound.obligations} obligation${facts.tla.bound.obligations === 1 ? "" : "s"}.`],
     [`${facts.h2spec.passed}/${facts.h2spec.total}`, "h2spec, strict", `The independent HTTP/2 conformance suite, version ${facts.h2spec.version}, against the native listener on ${facts.h2spec.date}, with no skips.`],
     [String(facts.conformanceModules), "conformance modules", "Suites registered against the specs they implement: HTTP/1.1 (RFC 9112), HTTP/3 (9114), HPACK (7541), WebSocket (6455), TLS 1.3 (8446), QUIC (9000) and RaptorQ (6330), among others."],
   ];
@@ -63,7 +65,7 @@ function conformance() {
     id: "conformance",
     eyebrow: "Conformance",
     title: "Held to *outside* tests.",
-    kicker: "Some checks are only worth something if somebody else wrote them: a model checker exploring every state of the specification, and protocol suites the project doesn't control.",
+    kicker: "Some checks are only worth something if somebody else wrote them: a model checker that visits every reachable state of a small model of the specification, and protocol suites the project doesn't control.",
     body: `<ul class="tally">${items.map(([n, label, what]) => `<li class="reveal"><b>${n}</b><strong>${escape(label)}</strong><p>${copy(what)}</p></li>`).join("")}</ul>`,
   });
 }
@@ -83,7 +85,7 @@ function tests() {
       body: `<dl class="counts">
 <div><dt>Test functions</dt><dd>${facts.fmt(facts.tests)}</dd><p>Unit tests inside the modules, integration suites, metamorphic and golden tests.</p></div>
 <div><dt>Fuzz targets</dt><dd>${facts.fmt(facts.fuzzTargets)}</dd><p>Structure-aware fuzzers for parsers, codecs, protocols and state machines.</p></div>
-<div><dt>Unsafe boundaries</dt><dd>${facts.unsafeLedger.rows}</dd><p>The main crate denies <code>unsafe</code>; each exception (${facts.fmt(facts.unsafeLedger.operations)} operations: reactor FFI, SIMD, OS calls) is in a ledger with its safety argument.</p></div>
+<div><dt>Unsafe boundaries</dt><dd>${facts.unsafeLedger.rows}</dd><p>The main crate denies <code>unsafe</code>. Every exception in the workspace (${facts.fmt(facts.unsafeLedger.operations)} operations: reactor FFI, SIMD, OS calls, test harnesses) is in a ledger with its safety argument.</p></div>
 <div><dt>Error codes</dt><dd>${facts.errorCodes}</dd><p>Stable <code>ASUP-E…</code> codes, each with a page that says what went wrong and what to do.</p></div>
 </dl>`,
       note: `${forbid} forbid \`unsafe\` outright. Counts from ${facts.head} (${facts.headDate}).`,

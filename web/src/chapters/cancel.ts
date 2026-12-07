@@ -1,4 +1,6 @@
 /** Chapter 2: cancellation is a protocol: request, drain, finalize, complete. */
+import { codebox } from "../code";
+import { snippet } from "../engine-code";
 import { cancelKindDocs } from "../facts";
 import { CLOSE_SAY, gantt, protocol } from "../gantt";
 import { escape } from "../layout";
@@ -93,7 +95,7 @@ function races(o: CancelInput) {
     eyebrow: "Combinators",
     title: "A race *drains* its losers.",
     kicker:
-      "`tokio::select!` drops the losing futures, and any task they spawned keeps running. Asupersync's race cancels the losers with `RaceLost`, waits for them and for everything they spawned to drain, and only then returns the winner's value. Timeouts, quorums, retries and hedges are built the same way.",
+      "`tokio::select!` drops the losing futures, and any task they spawned keeps running. Asupersync's race cancels the losers with `RaceLost`, waits for them and for everything they spawned to drain, and only then returns the winner's value. The scoped timeout, quorum, retry and hedge on `Cx` work the same way.",
     body: figure({
       name: "race",
       kind: "live",
@@ -107,7 +109,8 @@ ${sized({ className: "race-say", attrs: 'data-out="say" aria-live="polite"' }, R
   RACE_SAY.done({ ...run, winner: "replica-a", winner_done_ns: 188e6, returned_ns: 288e6 }, 88.8),
   RACE_SAY.running,
   RACE_SAY.failed("The engine's worker stopped: a long reason that wraps."),
-])}`,
+])}
+${codebox({ label: "the race, as it ran", source: snippet("race"), lang: "rust", copy: false })}`,
       foot: `<ul class="fkey">${footItem('<i class="sw sw-run"></i>', "Racing", "The branch working toward its answer.")}${footItem('<i class="sw sw-cxl"></i>', "Lost", "Cancelled with `RaceLost`, cleaning up.")}${footItem('<i class="sw sw-plan"></i>', "Cut short", "Where a loser would have finished if it had been left to run.")}${footItem('<i class="sw sw-child"></i>', "Prefetch", "The task each branch spawned; a loser's is cancelled and drained with it.")}</ul>`,
     }),
   });

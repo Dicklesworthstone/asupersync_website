@@ -397,6 +397,32 @@
 .hero-field .c-fp dd {
   color: var(--amber-2);
 }
+/* The readouts change on every frame while a run plays. Each sits in a box of its own fixed size with
+   strict containment, so a new value lays out that box alone, not the hero around it. The sizes hold the
+   longest text each can show in the monospaced face: "0000 ms", "0 held · 0 ✓ · 0 ✕", "00 / 00 passed"
+   and twelve hex digits. */
+.hero-field .chip [data-out] {
+  display: inline-block;
+  contain: strict;
+  height: 1.2em;
+  vertical-align: bottom;
+}
+.hero-field [data-out="time"] {
+  width: 7ch;
+}
+.hero-field [data-out="obl"] {
+  width: 20ch;
+}
+.hero-field [data-out="orc"] {
+  width: 14ch;
+}
+.hero-field [data-out="fp"] {
+  width: 12ch;
+}
+.hero-field .chip [data-out="flag"] {
+  contain: none;
+  height: auto;
+}
 .flag {
   margin-left: 0.5rem;
   padding: 0.12rem 0.45rem;
@@ -2617,8 +2643,9 @@ b.bad,
 }
 .rq-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(1.4rem, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(auto-fill, minmax(2.2rem, 1fr));
+  gap: 5px;
+  max-width: 48rem;
 }
 .rq-grid i {
   aspect-ratio: 1;

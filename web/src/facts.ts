@@ -41,10 +41,14 @@ export const fmt = (n: number) => n.toLocaleString("en-US");
 
 /* ---------- The release and the history ---------- */
 const cargo = read("Cargo.toml");
-export const version = one(cargo, /^version = "([^"]+)"/m, "the crate version");
-const [tagName, tagDate] = git("for-each-ref", "--sort=-creatordate", "--count=1", "--format=%(refname:short) %(creatordate:short)", "refs/tags").trim().split(" ");
-export const release = { tag: tagName!, date: tagDate! };
-if (release.tag !== `v${version}`) console.warn(`Warning: the newest tag is ${release.tag}, but Cargo.toml says ${version}.`);
+// The release the site describes: the highest vX.Y.Z tag, pre-releases left out. Main's Cargo.toml may
+// already name the next version before it ships, so the version on the page comes from the tag.
+const tagName = git("tag", "--list", "v[0-9]*", "--sort=-v:refname")
+  .split("\n")
+  .find((t) => /^v\d+\.\d+\.\d+$/.test(t));
+if (!tagName) throw Error("facts: the checkout has no vX.Y.Z release tag");
+export const release = { tag: tagName, date: git("for-each-ref", "--format=%(creatordate:short)", `refs/tags/${tagName}`).trim() };
+export const version = tagName.slice(1);
 export const head = git("rev-parse", "--short=9", "HEAD").trim();
 export const headDate = git("log", "-1", "--format=%cs").trim();
 export const commits = floor(Number(git("rev-list", "--count", "HEAD")), "commits", 20000);
@@ -176,7 +180,15 @@ export const leanInvariants = json<{ invariants: LeanInvariant[] }>("formal/lean
 floor(leanInvariants.length, "Lean invariants", 6);
 const tlc = json<{ status: string; distinct_states: string; violations: number; invariants_checked: string[] }>("formal/tla/output/result.json");
 if (tlc.status !== "pass") throw Error(`facts: the recorded TLC run is "${tlc.status}", not a pass`);
-export const tla = { states: Number(tlc.distinct_states), violations: tlc.violations, invariants: tlc.invariants_checked };
+/** The bound TLC checked within: how many tasks, regions and obligations the configuration allows. */
+const tlaConfig = read("formal/tla/Asupersync_MC.cfg");
+const tlaSize = (name: string) => one(tlaConfig, new RegExp(`^\\s*${name} = \\{([^}]*)\\}`, "m"), `${name} in Asupersync_MC.cfg`).split(",").length;
+export const tla = {
+  states: Number(tlc.distinct_states),
+  violations: tlc.violations,
+  invariants: tlc.invariants_checked,
+  bound: { tasks: tlaSize("TaskIds"), regions: tlaSize("RegionIds"), obligations: tlaSize("ObligationIds") },
+};
 /** The independent HTTP/2 run the page quotes, checked against its note. */
 const h2 = read("conformance/http2_h2spec.md");
 if (!/passed all 147 cases with zero skips/.test(h2)) throw Error("facts: conformance/http2_h2spec.md no longer records 147 of 147 cases passing");
@@ -223,7 +235,8 @@ function tableAfter(text: string, from: number): { rows: string[][]; end: number
   const rows = lines.slice(2).map((l) => l.split(/(?<!\\)\|/).slice(1, -1).map((c) => c.trim()));
   return { rows, end: at };
 }
-const readme = read("README.md");
+// The tables come from the release's README too, so the measurements and the map describe what shipped.
+const readme = releaseReadme;
 const benchAt = readme.indexOf("### Measured against tokio");
 if (benchAt < 0) throw Error("facts: README.md has no \"Measured against tokio\" section");
 const benchIntro = readme.slice(benchAt, readme.indexOf("\n|", benchAt));

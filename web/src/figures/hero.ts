@@ -7,7 +7,7 @@
 import { call, config, latest, warm } from "../client/engine";
 import { HERO_SAY, REGION_WORD, chipValues, lane, mapMarkup, oblPhase, regionPhase, span, strip, taskPhase } from "../heromap";
 import { HERO, heroRequest, type CancelTarget, type HeroRun } from "../scenes";
-import { $, $$, blocked, getJson, hold, problem, reduced, seen, segmented, setAttr, setText, slider } from "./lib";
+import { $, $$, blocked, getJson, hold, problem, reduced, seen, segmented, setAttr, setText, slider, whenIdle } from "./lib";
 
 /** Wall time a run takes to play: about 8 ms per virtual millisecond, within 2.2 s to 4.2 s. */
 const playFor = (run: HeroRun) => Math.min(4200, Math.max(2200, (span(run) / 1e6) * 8));
@@ -22,6 +22,8 @@ export default function hero(root: HTMLElement) {
   let at = HERO.at;
   let runs = 0;
   let frame = 0;
+  let onScreen = true;
+  new IntersectionObserver((list) => (onScreen = list.at(-1)!.isIntersecting)).observe(map);
   // Every trace seen in this tab, by its inputs: the build's run is the first.
   const traces = new Map<string, { hash: string; name: string }>();
   const key = (t: CancelTarget, a: number) => (t === "none" ? "none" : `${t}@${a}`);
@@ -75,7 +77,8 @@ export default function hero(root: HTMLElement) {
     const dur = playFor(run);
     const start = performance.now();
     const step = (now: number) => {
-      const p = Math.min(1, (now - start) / dur);
+      // Scrolled away mid-run: finish at once rather than animate off screen.
+      const p = onScreen ? Math.min(1, (now - start) / dur) : 1;
       draw(run, p * total, p >= 1);
       if (p < 1) frame = requestAnimationFrame(step);
       else {
@@ -101,9 +104,12 @@ export default function hero(root: HTMLElement) {
       return; // The end state the build wrote stays; the controls still work.
     }
     traces.set(key(HERO.target, HERO.at), { hash: recorded.report.event_hash, name: "the build" });
-    // `data-played` marks that the recorded run is in hand (the smoke test waits for it).
-    if (runs === 0) play(recorded, () => root.setAttribute("data-played", ""));
-    else root.setAttribute("data-played", "");
+    // `data-played` marks that the recorded run is in hand (the smoke test waits for it). The run plays in
+    // the first idle spell after load, so it never competes with the page's own first layout and paint;
+    // without requestIdleCallback the map keeps the end state the build wrote.
+    const done = () => root.setAttribute("data-played", "");
+    if (runs > 0 || typeof requestIdleCallback !== "function") return done();
+    whenIdle(() => (runs === 0 && onScreen ? play(recorded!, done) : done()));
   });
 
   const run = latest<HeroRun>();

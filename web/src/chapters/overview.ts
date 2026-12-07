@@ -31,7 +31,7 @@ const CARDS: [id: (typeof CHAPTER_ORDER)[number], colour: string, title: string,
   ["cancel", "#ffb547", "Cancel is a protocol", "Request, drain, finalize: a cancelled task cleans up and returns.", () => `${facts.cancelKinds.length} kinds of cancel, each with its cause`],
   ["obligations", "#a98bff", "Nothing left half-done", "Permits, leases and transactions end in a commit or an abort.", () => `${facts.obligationKinds.length} obligation kinds, counted`],
   ["lab", "#2fd3b0", "Bugs on replay", "Seeded schedules, exhaustive search, receipts that replay a failure.", () => `${facts.oracles.all.length} oracles after every run`],
-  ["stack", "#4fd6ff", "A whole runtime", "HTTP/1–3, gRPC, QUIC, databases, telemetry and supervision, first-party.", () => `${facts.fmt(facts.srcLines)} lines in src/`],
+  ["stack", "#4fd6ff", "A whole runtime", "HTTP/1–3, gRPC, QUIC, databases, telemetry and supervision, built in.", () => `${facts.fmt(facts.srcLines)} lines in src/`],
   ["proof", "#4ade80", "Checked, not just claimed", "A Lean model, a TLA+ spec, outside conformance suites, fuzzing.", () => `${facts.leanTheorems} Lean theorems, ${facts.fuzzTargets} fuzz targets`],
   ["start", "#6cc8f7", "Get started", "Stable Rust, one line in Cargo.toml, a four-step on-ramp.", () => `v${facts.version} on crates.io`],
 ];

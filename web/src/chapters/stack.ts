@@ -150,7 +150,7 @@ function protocols() {
     eyebrow: "Protocols",
     title: "The wire, *first-party*.",
     kicker:
-      "The protocol stack is written for this runtime rather than adapted to it: a request handler's region owns its body stream, its database call and its outgoing gRPC, so a client hanging up cancels all three through the same protocol.",
+      "The protocol stack is written for this runtime rather than adapted to it. A handler runs in a region, and what it starts there (a body stream, a query, an outgoing call) is cancelled and drained through the same protocol as any other task when the region closes.",
     body: `<ul class="protos">${cards
       .map(([name, what, status]) => `<li class="reveal"><h4>${escape(name)}</h4><p>${copy(what)}</p><span class="pstat" data-st="${status.split(" ")[0]!.toLowerCase()}">${escape(status)}</span></li>`)
       .join("")}</ul>
@@ -179,7 +179,7 @@ function coverage() {
       todo: "Each area of the tokio ecosystem, and asupersync's answer",
       className: "fig-coverage",
       body: `<div class="cv-head" aria-hidden="true"><span>Area</span><span>Typical tokio crates</span><span>Status</span><span>Maturity</span></div><ul class="cv">${rows}</ul>`,
-      note: `From the "Tokio Ecosystem Coverage Map" in the project's README, read when this page was built. Crates that need tokio's runtime itself stay behind an explicit boundary; \`asupersync-tokio-compat\` adapts hyper, tower and tokio-io traits, not the runtime.`,
+      note: `From the "Tokio Ecosystem Coverage Map" in the ${facts.release.tag} README. Crates that need tokio's runtime itself stay behind an explicit boundary; \`asupersync-tokio-compat\` adapts hyper, tower and tokio-io traits, not the runtime.`,
     }),
   });
 }

@@ -43,6 +43,7 @@ export const DESCRIPTION =
 export const PAGES: [path: string, label: string][] = [
   ["/", "Overview"],
   ["/start/", "Get started"],
+  ["/atp/", "ATP"],
 ];
 
 const pages = (path: string) =>

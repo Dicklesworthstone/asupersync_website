@@ -64,7 +64,7 @@ function seeds(o: LabInput) {
     eyebrow: "Deterministic replay",
     title: "Same seed, *same world*.",
     kicker:
-      "Three producers push A, B and C into a shared log, yielding between pushes. Each seed picks a different order, and the same seed always picks the same one. The trace class is the same for every seed: the producers never touch anything the others can see, so every order is equivalent, and the lab knows it.",
+      "Three producers push A, B and C into a shared log, yielding between pushes. Each seed picks a different order, and the same seed always picks the same one. The trace class is the same for every seed: the log is plain shared memory the runtime can't observe, so it sees no dependency between the producers and counts every order as equivalent.",
     body: figure({
       name: "seeds",
       kind: "live",

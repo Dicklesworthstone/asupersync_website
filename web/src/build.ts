@@ -27,7 +27,7 @@ import {
   type SeedsRun,
   type SuperviseRun,
 } from "./scenes";
-import { engineStamp } from "./stamp";
+import { engineStamp, recordedEngineStamp } from "./stamp";
 import { runWasi } from "./wasi";
 
 const root = resolve(import.meta.dir, "..");
@@ -62,12 +62,13 @@ const wasmPath = join(root, "engine/dist/asup-web.wasm");
 if (!existsSync(wasmPath)) throw Error("engine/dist/asup-web.wasm is missing; run `bun run engine`");
 const wasm = readFileSync(wasmPath);
 const module = new WebAssembly.Module(wasm);
-{
-  const stampPath = join(root, "engine/dist/asup-web.stamp");
-  const built = existsSync(stampPath) ? readFileSync(stampPath, "utf8").trim() : "";
-  const now = engineStamp();
-  if (built !== now) console.warn(`Warning: the engine was built from ${built || "(not recorded)"}; the sources are now ${now}. Run \`bun run engine\` to rebuild it.`);
-}
+const built = recordedEngineStamp();
+if (built !== engineStamp()) console.warn(`Warning: the engine was built from ${built || "(not recorded)"}; the sources are now ${engineStamp()}. Run \`bun run engine\` to rebuild it.`);
+/** The release the engine was built from, as its stamp records it: what the live figures run. */
+const engineRelease = built.split(" ")[1] ?? "";
+if (!/^v\d+\.\d+\.\d+$/.test(engineRelease)) throw Error(`engine/dist/asup-web.stamp doesn't name the release it was built from (${built || "missing"}); run \`bun run engine\``);
+if (engineRelease !== facts.release.tag)
+  console.warn(`Warning: the page describes asupersync ${facts.release.tag}, but the engine runs ${engineRelease}. Rebuild it with ASUPERSYNC_TAG=${facts.release.tag} bun run engine.`);
 let requests = 0;
 async function engine<T>(req: { op: string; [k: string]: unknown }): Promise<T> {
   requests++;
@@ -169,6 +170,7 @@ page({
   title: "Asupersync · Async Rust that finishes what it starts",
   body: home({
     engineBytes: wasm.length,
+    engineRelease,
     hero,
     regions: { budget },
     cancel: { run: hero, race },
@@ -193,7 +195,7 @@ page({
   share: share("atp"),
   title: "ATP: file transfer over RaptorQ",
   description: "ATP moves files over TCP, QUIC or RaptorQ-over-UDP with verified commits and transfers that resume after a crash. A fountain code decoding in your browser, and the measurements against rsync, wins and losses.",
-  body: atp({ raptorq, engineBytes: wasm.length }),
+  body: atp({ raptorq, engineBytes: wasm.length, engineRelease }),
   head: homeHead,
   solid: true,
 });

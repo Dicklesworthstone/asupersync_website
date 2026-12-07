@@ -7,7 +7,7 @@ import { regions, type RegionsInput } from "./chapters/regions";
 import { stack, type StackInput } from "./chapters/stack";
 import { start } from "./chapters/start";
 import * as facts from "./facts";
-import { HERO_SAY, chipValues, counts, mapMarkup, span, strip } from "./heromap";
+import { HERO_SAY, chipValues, mapMarkup, span, strip } from "./heromap";
 import { escape, repo } from "./layout";
 import { CHAPTER_ORDER, copy, icon, range, seg, sized, type Chapter } from "./parts";
 import { HERO, TARGETS, type HeroRun } from "./scenes";
@@ -21,6 +21,8 @@ export const homeNav = chapters
 
 export interface HomeInput {
   engineBytes: number;
+  /** The asupersync release the engine was built from, as its stamp records it. */
+  engineRelease: string;
   hero: HeroRun;
   regions: RegionsInput;
   cancel: Parameters<typeof cancel.render>[0];
@@ -68,7 +70,7 @@ ${sized({ className: "runs", attrs: 'data-out="runs" aria-live="polite"' }, HERO
   HERO_SAY.done(88, 88.8, 8888e6, null),
   HERO_SAY.unloaded("The engine's worker stopped: a long reason that wraps."),
 ])}
-<p class="hero-note">${copy(`This is asupersync's deterministic lab runtime (\`LabRuntime\`, asupersync ${facts.release.tag}) compiled to WebAssembly (${mb} MB) and run in a Web Worker. Time is virtual: a task that sleeps 300 ms costs nothing to simulate, and the same inputs give the same trace on every machine.`)}</p>
+<p class="hero-note">${copy(`This is asupersync's deterministic lab runtime (\`LabRuntime\`, asupersync ${o.engineRelease}, with a small fix that lets it start on wasm32) compiled to WebAssembly (${mb} MB) and run in a Web Worker. Time is virtual: a task that sleeps 300 ms costs nothing to simulate, and the same inputs give the same trace on every machine.`)}</p>
 </div>
 </section>`;
 }
@@ -78,8 +80,13 @@ function stats() {
     [facts.fmt(facts.tests), "test functions", `In the source tree, plus ${facts.fmt(facts.fuzzTargets)} fuzz targets`, "#tests"],
     [String(facts.oracles.all.length), "invariant oracles", `${facts.oracles.fed.length} of them fed from runtime state on every lab run`, "#oracles"],
     [`${facts.h2spec.passed}/${facts.h2spec.total}`, "h2spec, strict", "The native HTTP/2 listener against the independent conformance suite", "#conformance"],
-    [String(facts.leanTheorems), "Lean theorems", `${facts.leanInvariants.length} invariants of the runtime's model, no \`sorry\``, "#model"],
-    ["0", "tokio in the default build", "Runtime, HTTP, gRPC, QUIC and databases are first-party", "#inside"],
+    [
+      String(facts.leanTheorems),
+      "Lean theorems",
+      `${facts.leanInvariants.length} invariants of the runtime's model, ${facts.leanSorry === 0 ? "no `sorry`" : `${facts.leanSorry} \`sorry\` left`}`,
+      "#model",
+    ],
+    ["0", "tokio in the default build", "The runtime, HTTP, gRPC and QUIC are asupersync's own", "#inside"],
   ];
   return `<section class="stats-band" aria-label="Asupersync in numbers"><div class="wrap"><ul class="stats">${items
     .map(([n, label, note, to]) => `<li><a href="${to}"><b>${n}</b><strong>${label}</strong><span>${copy(note)}</span></a></li>`)
