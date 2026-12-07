@@ -1,9 +1,9 @@
 /**
  * Which asupersync a build of the engine came from: the release tag engine/build.sh exports, the commit
- * that tag names, a hash of engine/wasi.patch, and a hash of the engine's own sources. engine/build.sh
+ * that tag names, a hash of engine/wasi.patch, and a hash of the engine's own inputs. engine/build.sh
  * records it beside the module, and the site's build warns when the engine is older than its inputs.
  *
- * `bun src/stamp.ts <file>` writes the current stamp to <file> (engine/build.sh does this).
+ * `bun src/stamp.ts` prints the current stamp; `bun src/stamp.ts <file>` writes it to <file>.
  * ASUPERSYNC_ROOT and ASUPERSYNC_TAG override the checkout and the tag, as they do for build.sh.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -27,7 +27,7 @@ export function engineTag(): string {
 
 /** The asupersync checkout build.sh exports from. */
 export function asupersyncRoot(): string {
-  return process.env.ASUPERSYNC_ROOT ?? resolve(web, "../../asupersync");
+  return resolve(process.env.ASUPERSYNC_ROOT || join(web, "../../asupersync"));
 }
 
 /** Read-only git: other agents work in the asupersync checkout, so never take its index lock. */
@@ -38,17 +38,24 @@ function git(repo: string, ...args: string[]): string {
 
 const short = (text: string | Uint8Array) => Bun.hash(text).toString(16).padStart(16, "0").slice(0, 12);
 const read = (file: string) => (existsSync(file) ? readFileSync(file) : new Uint8Array());
+/** A file's git blob id (`git hash-object --no-filters`), which build.sh puts in the export's directory name. */
+const blobId = (bytes: Uint8Array) => new Bun.CryptoHasher("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 
-/** `asupersync <tag> <commit> patch <hash> engine <hash>`, for the inputs as they are now. */
+/** The files that make the module besides asupersync and the patch: its sources, its locked dependencies, and the script that builds and optimizes it. */
+const ENGINE_INPUTS = ["Cargo.toml", "Cargo.lock", "src/main.rs", "build.sh"];
+
+/**
+ * `asupersync <tag> <commit> patch <hash> engine <hash>`, for the inputs as they are now. The tag stays the
+ * second word: the site's build reads it from there. The commit is the one build.sh exports (the tag, never
+ * a branch of the same name), or "unknown" without the checkout.
+ */
 export function engineStamp(): string {
   const tag = engineTag();
-  const commit = git(asupersyncRoot(), "rev-parse", "--verify", "-q", `${tag}^{commit}`).slice(0, 12) || "unknown";
+  const commit = git(asupersyncRoot(), "rev-parse", "--verify", "-q", `refs/tags/${tag}^{commit}`).slice(0, 12) || "unknown";
   const patchFile = join(engine, "wasi.patch");
-  const patch = existsSync(patchFile) ? short(readFileSync(patchFile)) : "none";
-  // The engine's own inputs: a changed scenario or dependency is as much a new engine as a new tag.
-  const sources = ["Cargo.toml", "Cargo.lock", "src/main.rs"]
-    .map((f) => `${f}\n${new TextDecoder().decode(read(join(engine, f)))}`)
-    .join("\n");
+  const patch = existsSync(patchFile) ? blobId(readFileSync(patchFile)).slice(0, 12) : "none";
+  // A changed scenario, dependency or build step is as much a new engine as a new tag.
+  const sources = ENGINE_INPUTS.map((f) => `${f}\n${new TextDecoder().decode(read(join(engine, f)))}`).join("\n");
   return `asupersync ${tag} ${commit} patch ${patch} engine ${short(sources)}`;
 }
 
@@ -71,6 +78,6 @@ export function engineStampWarning(file = engineStampFile): string | null {
 
 if (import.meta.main) {
   const file = process.argv[2];
-  if (!file) throw Error("usage: bun src/stamp.ts <file>");
-  writeFileSync(file, `${engineStamp()}\n`);
+  if (file) writeFileSync(file, `${engineStamp()}\n`);
+  else console.log(engineStamp());
 }
