@@ -86,6 +86,10 @@ const budget = await engine<BudgetRun>(budgetRequest());
 const supervise = {
   one_for_one: await engine<SuperviseRun>(superviseRequest()),
   one_for_all: await engine<SuperviseRun>(superviseRequest(undefined, "one_for_all")),
+  // Every run the figure's controls can ask for, so its status line keeps room for the longest.
+  room: await Promise.all(
+    ([1, 2, 5] as const).flatMap((n) => (["one_for_one", "one_for_all"] as const).map((policy) => engine<SuperviseRun>(superviseRequest(n, policy)))),
+  ),
 };
 const raptorq = await engine<RaptorqRun>(raptorqRequest());
 console.log(`Engine ran ${requests} requests in ${(performance.now() - t0).toFixed(0)} ms.`);

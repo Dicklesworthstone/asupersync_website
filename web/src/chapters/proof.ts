@@ -93,11 +93,21 @@ function tests() {
   });
 }
 
+/** A no-break space, written by its code so the source shows it. */
+const NBSP = String.fromCharCode(0xa0);
+
 function cost() {
   const b = facts.bench;
+  // On a phone each row becomes a block (see .bench in home.css), each value under its column's name; the
+  // explicit roles keep it a table for a screen reader, which Safari forgets once a table is restyled. A
+  // number keeps its unit on its line ("4.4–10.7 µs", "29–42 K").
+  const value = (s: string) => escape(s).replace(/(\d) ([µμ]s|ns|ms|K|M)(?=\s|\/|$)/g, `$1${NBSP}$2`);
   const table = (rows: facts.BenchRow[], head: [string, string, string, string]) =>
-    `<table class="bench"><thead><tr>${head.map((h) => `<th scope="col">${escape(h)}</th>`).join("")}</tr></thead><tbody>${rows
-      .map((r) => `<tr><th scope="row">${escape(r.what)}</th><td>${escape(r.ours)}</td><td>${escape(r.theirs)}</td><td><b>${escape(r.ratio)}</b></td></tr>`)
+    `<table class="bench" role="table"><thead role="rowgroup"><tr role="row">${head.map((h) => `<th scope="col" role="columnheader">${escape(h)}</th>`).join("")}</tr></thead><tbody role="rowgroup">${rows
+      .map(
+        (r) =>
+          `<tr role="row"><th scope="row" role="rowheader">${escape(r.what)}</th><td role="cell" data-label="${escape(head[1])}">${value(r.ours)}</td><td role="cell" data-label="${escape(head[2])}">${value(r.theirs)}</td><td role="cell" data-label="${escape(head[3])}"><b>${value(r.ratio)}</b></td></tr>`,
+      )
       .join("")}</tbody></table>`;
   return section({
     id: "cost",

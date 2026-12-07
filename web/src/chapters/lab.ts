@@ -30,6 +30,8 @@ export interface LabInput {
 function explore(o: LabInput) {
   const run = o.explore.bug;
   const first = run.schedules.find((s) => !s.ok);
+  // Room for the larger of the two searches, so switching between them never changes the grid's height.
+  const slots = Math.max(o.explore.bug.schedules_explored, o.explore.fixed.schedules_explored);
   return section({
     id: "explore",
     eyebrow: "Schedule search",
@@ -45,7 +47,7 @@ function explore(o: LabInput) {
 <div class="ex-grid">
 <div class="ex-code"><div class="pair-panel" data-panel="bug">${codebox({ label: "each task", source: snippet("explore-bug"), lang: "rust", copy: false })}</div><div class="pair-panel" data-panel="fixed" hidden>${codebox({ label: "each task", source: snippet("explore-fixed"), lang: "rust", copy: false })}</div></div>
 <div class="ex-out">
-<div class="ex-cells" data-out="cells" role="img" aria-label="Every schedule as a cell: ${run.failing} red, ${run.schedules_explored - run.failing} green">${cells(run)}</div>
+<div class="ex-cells" data-out="cells" data-slots="${slots}" role="img" aria-label="${EXPLORE_SAY.cellsLabel(run)}">${cells(run, slots)}</div>
 ${sized({ className: "ex-say", attrs: 'data-out="summary" aria-live="polite"' }, EXPLORE_SAY.summary(run), [EXPLORE_SAY.summary(o.explore.fixed), EXPLORE_SAY.running, EXPLORE_SAY.failed("The engine's worker stopped: a long reason that wraps.")])}
 <p class="micro">The first failing schedule</p>
 ${sized({ className: "ex-il", wrap: "div", tag: "div", attrs: 'data-out="il"' }, interleaving(first, run.expected), [interleaving(undefined, run.expected)])}

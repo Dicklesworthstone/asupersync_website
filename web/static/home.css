@@ -60,7 +60,9 @@
   .hero {
     min-height: min(100svh, 66rem);
   }
-  .hero-copy > * {
+  /* The words keep to the left of the map at every width; `.hero .lede` needs its own cap to stay inside. */
+  .hero-copy > *,
+  .hero .hero-copy .lede {
     max-width: min(36rem, 40vw);
   }
   .hero-field {
@@ -198,15 +200,41 @@
 .rg > header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem;
+  gap: 0.5rem;
   margin-bottom: 0.6rem;
+  white-space: nowrap;
 }
 .rg-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font: 600 0.82rem/1.2 var(--mono);
   color: #fff;
 }
+/* "Cancelled" is a tag on the region's top border: it takes no room in the header, so the narrowest region
+   holds its name and its longest status word, and a cancel landing never moves anything. */
+.rg-cxl {
+  position: absolute;
+  top: 0;
+  left: 0.7rem;
+  transform: translateY(-50%);
+  padding: 0.06rem 0.45rem;
+  border: 1px solid rgb(255 181 71 / 0.6);
+  border-radius: 99rem;
+  background: #171209;
+  font: 600 0.58rem/1.3 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--amber);
+  visibility: hidden;
+}
+.rg[data-cxl] > header > .rg-cxl {
+  visibility: visible;
+}
 .rg-st {
+  flex: none;
+  margin-left: auto;
   padding: 0.12rem 0.5rem;
   border: 1px solid rgb(91 155 255 / 0.4);
   border-radius: 99rem;
@@ -217,10 +245,6 @@
 }
 .rg[data-cxl] {
   border-color: rgb(255 181 71 / 0.75);
-}
-.rg[data-cxl] > header .rg-name::after {
-  content: " · cancelled";
-  color: var(--amber);
 }
 .rg[data-st="draining"] {
   border-style: dashed;
@@ -248,13 +272,15 @@
 }
 .rg-kids {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.6rem;
   margin: 0.6rem 0;
 }
-@media (max-width: 479px) {
+/* Two request regions side by side need about 200 px each for a task row (dot, name, lane, obligation);
+   below a 540 px screen they stack. */
+@media (max-width: 539px) {
   .rg-kids {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .tks {
@@ -441,6 +467,13 @@
 .flag.busy {
   border-color: rgb(255 211 138 / 0.45);
   color: var(--amber-2);
+}
+.flag.bad {
+  border-color: rgb(251 113 133 / 0.45);
+  color: var(--bad);
+}
+.runs .diff {
+  color: var(--bad);
 }
 @media (max-width: 479px) {
   .hero-field .c-orc {
@@ -1022,11 +1055,18 @@
   background: none;
 }
 /* While a figure's run is in the engine, its readouts dim a little. */
-.fig[data-busy] [data-out] {
+.fig :is(.gantt, .rcs, .oracles, .ex-cells, .sd, .sv, .rq-grid) {
   transition: opacity 0.2s;
 }
 .fig[data-busy] :is(.gantt, .rcs, .oracles, .ex-cells, .sd, .sv, .rq-grid) {
   opacity: 0.6;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fig :is(.gantt, .rcs, .oracles, .ex-cells, .sd, .sv, .rq-grid),
+  .bud-row > i,
+  .rq-meter i {
+    transition: none;
+  }
 }
 
 /* ---------- At a glance ---------- */
@@ -1678,8 +1718,10 @@ b.bad,
   font-size: 0.78rem;
   color: var(--amber-2);
 }
+/* Room for two lines in every row, whatever the run: the figure keeps its height from one run to the next. */
 .proto span:last-child {
   grid-column: 1 / -1;
+  min-height: 2.9em;
   font-size: 0.8rem;
   line-height: 1.45;
   color: var(--muted);
@@ -1848,6 +1890,11 @@ b.bad,
   color: var(--ok);
   white-space: nowrap;
 }
+.rc-ret.flip span {
+  left: auto;
+  right: 0.3rem;
+  transform: none;
+}
 .race-say {
   margin-top: 1.8rem !important;
 }
@@ -1993,11 +2040,17 @@ b.bad,
   aspect-ratio: 1;
   border-radius: 2px;
 }
+/* A failing schedule is struck through as well as red, so the difference doesn't rest on colour alone. */
 .ex-cells i.f {
-  background: rgb(251 113 133 / 0.75);
+  background: linear-gradient(135deg, transparent 42%, rgb(4 6 11 / 0.85) 42% 58%, transparent 58%), rgb(251 113 133 / 0.8);
 }
 .ex-cells i.p {
   background: rgb(74 222 128 / 0.75);
+}
+/* Room kept for the larger search: blank cells that hold the grid's rows. */
+.ex-cells i.e,
+.rq-grid i.e {
+  visibility: hidden;
 }
 .il {
   display: grid;
@@ -2073,6 +2126,7 @@ b.bad,
 .sd-seed {
   font: 500 0.76rem/1 var(--mono);
   color: var(--soft);
+  white-space: nowrap;
 }
 .sd-order {
   display: flex;
@@ -2116,7 +2170,7 @@ b.bad,
     display: none;
   }
   .sd li {
-    grid-template-columns: 3.6rem minmax(0, 1fr);
+    grid-template-columns: 4.6rem minmax(0, 1fr);
   }
   .sd-hash,
   .sd-class {
@@ -2184,17 +2238,35 @@ b.bad,
   color: #fff;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: clip;
+  text-overflow: ellipsis;
 }
 .tm small {
   font: 500 0.62rem/1 var(--mono);
   color: color-mix(in srgb, var(--g) 50%, #fff);
 }
-.tm.quiet span {
-  visibility: hidden;
+/* The build marks, for each range of screen widths, the tiles too small to hold their name whole there
+   (`hide-d`, `-t`, `-p`); line counts show on wide screens only. */
+@media (min-width: 1100px) {
+  .tm.hide-d span {
+    visibility: hidden;
+  }
 }
-.tm.big span {
-  font-size: clamp(0.7rem, 1.4vw, 1rem);
+@media (min-width: 600px) and (max-width: 1099px) {
+  .tm.hide-t span,
+  .tm small {
+    visibility: hidden;
+  }
+}
+@media (max-width: 599px) {
+  .tm.hide-p span,
+  .tm small {
+    visibility: hidden;
+  }
+}
+@media (min-width: 1100px) {
+  .tm.big span {
+    font-size: clamp(0.7rem, 1.4vw, 1rem);
+  }
 }
 .g-core {
   --g: var(--blue);
@@ -2440,7 +2512,7 @@ b.bad,
   background: var(--ok);
 }
 .gen.fail {
-  background: var(--bad);
+  background: repeating-linear-gradient(135deg, var(--bad) 0 5px, #c2485e 5px 8px);
 }
 .gen.cxl {
   background: var(--amber);
@@ -2581,12 +2653,52 @@ b.bad,
 .bench td b {
   color: #fff;
 }
+/* On a phone a row is a block: what was measured, then its three values side by side, each under its
+   column's name (the cell's data-label). The column heads are kept for screen readers only. */
 @media (max-width: 699px) {
-  .fig-cost .fig-body {
-    overflow-x: auto;
+  .bench,
+  .bench tbody,
+  .bench th,
+  .bench td {
+    display: block;
   }
-  .bench {
-    min-width: 36rem;
+  .bench thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .bench tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.8fr);
+    gap: 0.35rem 0.8rem;
+    padding: 0.75rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .bench tbody th {
+    grid-column: 1 / -1;
+  }
+  .bench tbody th,
+  .bench td {
+    padding: 0;
+    border: 0;
+  }
+  /* A range such as "0.30–0.74 µs" fits its column on one line down to a 320 px screen. */
+  .bench td {
+    font-size: clamp(0.68rem, 2.9vw, 0.76rem);
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  .bench td::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 0.15rem;
+    font: 500 0.58rem/1.3 var(--mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--faint);
   }
 }
 

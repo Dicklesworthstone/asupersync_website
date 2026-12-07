@@ -22,7 +22,8 @@ const chapter: Chapter = {
 };
 
 export interface StackInput {
-  supervise: { one_for_one: SuperviseRun; one_for_all: SuperviseRun };
+  /** The run the figure opens on, the one-for-all run, and every run its controls can ask for (for room). */
+  supervise: { one_for_one: SuperviseRun; one_for_all: SuperviseRun; room: SuperviseRun[] };
 }
 
 /* ---------- What's inside: src/ as a map ---------- */
@@ -87,6 +88,12 @@ const GROUPS: [group: string, label: string, modules: string[]][] = [
   ["otp", "Actors and supervision", "supervision spork app gen_server actor monitor link".split(" ")],
   ["ops", "Tools and telemetry", "observability cli bin console tracing_compat agent_swarm adapter_certification".split(" ")],
 ];
+/** The map's sizes: tier, px per unit across, px per unit down, px per letter of a label (see `inside`). */
+const TIERS = [
+  ["d", 6.1, 6.1, 6.8],
+  ["t", 3.3, 3.3, 5.6],
+  ["p", 1.8, 2.5, 5.4],
+] as const;
 /** Modules that hold the crate's own test harnesses, not the runtime. */
 const harness = (name: string) => /test|mutation|e2e|ndjson/.test(name);
 const groupOf = (name: string) => GROUPS.find(([, , ms]) => ms.includes(name))?.[0];
@@ -106,11 +113,14 @@ function inside() {
   const cells = tiles
     .map((t) => {
       const m = shown[t.i]!;
-      // A name shows where the tile has room for it: about 5.5 units a letter across, 5 units down.
-      const fits = t.h >= 5 && t.w >= Math.max(7, m.name.length * 1.35);
-      // A count only under a name that shows: a number alone names nothing.
-      const big = fits && t.w * t.h > 220;
-      return `<li class="tm g-${groupOf(m.name)}${fits ? "" : " quiet"}${big ? " big" : ""}" style="left:${((t.x / W) * 100).toFixed(3)}%;top:${((t.y / H) * 100).toFixed(3)}%;width:${((t.w / W) * 100).toFixed(3)}%;height:${((t.h / H) * 100).toFixed(3)}%" title="src/${m.name}: ${facts.fmt(m.lines)} lines"><span>${m.name}</span>${big ? `<small>${facts.fmt(m.lines)}</small>` : ""}</li>`;
+      // A name shows only where its tile holds it whole at the size the map is drawn (TIERS, each the
+      // narrowest screen of its range). Elsewhere the tile keeps its title.
+      const hide = TIERS.filter(([, across, down, letter]) => t.w * across < m.name.length * letter + 14 || t.h * down < 16)
+        .map(([tier]) => ` hide-${tier}`)
+        .join("");
+      // The larger label, with the line count under it, only on a wide screen and where that fits too.
+      const big = !hide.includes("hide-d") && t.w * t.h > 220 && t.w * 6.2 >= m.name.length * 9.8 + 14;
+      return `<li class="tm g-${groupOf(m.name)}${hide}${big ? " big" : ""}" style="left:${((t.x / W) * 100).toFixed(3)}%;top:${((t.y / H) * 100).toFixed(3)}%;width:${((t.w / W) * 100).toFixed(3)}%;height:${((t.h / H) * 100).toFixed(3)}%" title="src/${m.name}: ${facts.fmt(m.lines)} lines"><span>${m.name}</span>${big ? `<small>${facts.fmt(m.lines)}</small>` : ""}</li>`;
     })
     .join("");
   const legend = GROUPS.map(([g, label, ms]) => {
@@ -201,7 +211,7 @@ function supervision(o: StackInput) {
       body: `<div class="sv-ctl">${seg("policy", "Policy", [["one_for_one", "One for one"], ["one_for_all", "One for all"]], SUPERVISE.policy)}${seg("failures", "Failures", [["1", "1 failure"], ["2", "2"], ["5", "5"]], String(SUPERVISE.failures))}</div>
 <ol class="sv" data-out="rows">${generations(run)}</ol>
 ${sized({ className: "sv-say", attrs: 'data-out="say" aria-live="polite"' }, SUPERVISE_SAY.done(run, null), [
-  SUPERVISE_SAY.done(o.supervise.one_for_all, 88.8),
+  ...o.supervise.room.map((r) => SUPERVISE_SAY.done(r, 88.8)),
   SUPERVISE_SAY.running,
   SUPERVISE_SAY.failed("The engine's worker stopped: a long reason that wraps."),
 ])}`,

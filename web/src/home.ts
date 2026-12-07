@@ -44,7 +44,7 @@ function hero(o: HomeInput) {
 <div class="cta"><a class="btn go" href="/start/">Get started${icon("right")}</a><a class="btn" href="${repo}">${icon("star")}Star on GitHub</a></div>
 </div>
 <div class="hero-field">
-<div class="rmap" role="img" aria-label="A server region holding a listener, a metrics task and two request regions, each with tasks and the obligations they hold, shown at the end of the recorded run: every region closed and every obligation committed or aborted.">${mapMarkup(run)}</div>
+<div class="rmap" role="img" aria-label="A server region holding a listener, a metrics task and two request regions, each with its tasks and the obligations they hold. Each region is marked open, draining, finalizing or closed, and each obligation held, committed or aborted, as the run on show plays. The status line below the controls says what the run did.">${mapMarkup(run)}</div>
 <dl class="chips">
 ${chip("c-time", "Virtual time", `<span data-out="time">${v.time}</span>`)}
 ${chip("c-obl", "Obligations", `<span data-out="obl">${v.obl}</span>`)}
@@ -55,7 +55,7 @@ ${chip("c-fp", "Trace", `<span data-out="fp">${v.fp}</span>`, `<em class="flag" 
 <div class="wrap hero-console">
 <div class="console" role="group" aria-labelledby="console-title">
 <p class="micro console-title" id="console-title"><span class="live-dot" aria-hidden="true"></span>Run it in this tab</p>
-<div><p class="micro">Cancel</p>${seg("target", "Cancel", TARGETS, HERO.target)}</div>
+<div><p class="micro" aria-hidden="true">Cancel</p>${seg("target", "Region to cancel in the hero", TARGETS, HERO.target)}</div>
 <div class="console-dials">${range("at", "At", HERO.min, HERO.max, HERO.step, HERO.at, `${HERO.at} ms`)}</div>
 <div class="console-run">
 <div class="curve" aria-hidden="true"><p class="micro">Trace</p>${strip(run)}</div>

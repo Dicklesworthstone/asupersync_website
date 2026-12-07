@@ -73,7 +73,7 @@ function leak(o: ObligationsInput) {
       body: `${seg("variant", "Cleanup", [["correct", "With the abort"], ["leaky", "Without it"]], "correct")}
 <div class="leak-grid">
 <div class="leak-code"><div class="pair-panel" data-panel="correct">${codebox({ label: "the worker, as it ran", source: correct, lang: "rust", copy: false })}</div><div class="pair-panel" data-panel="leaky" hidden>${codebox({ label: "the worker, as it ran", source: leaky, lang: "rust", copy: false })}</div></div>
-<div class="leak-out"><p class="micro">What the lab reported</p><ul class="oracles" data-out="oracles">${oracleList(run)}</ul>
+<div class="leak-out"><p class="micro">What the lab reported</p>${sized({ tag: "ul", className: "oracles", attrs: 'data-out="oracles"' }, oracleList(run), [oracleList(o.leak.leaky)])}
 ${sized({ className: "leak-say", attrs: 'data-out="say" aria-live="polite"' }, LEAK_SAY.verdict(run), [LEAK_SAY.verdict(o.leak.leaky), LEAK_SAY.running, LEAK_SAY.failed("The engine's worker stopped: a long reason that wraps.")])}</div>
 </div>`,
       note: "The code above is the scenario the page's engine runs, in `LabRuntime` with leak panics switched to reports. The first eight of the run's oracle verdicts are shown, failures first.",

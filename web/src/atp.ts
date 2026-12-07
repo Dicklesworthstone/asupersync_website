@@ -6,6 +6,10 @@ import { copy, figure, footItem, icon, range, section, sized } from "./parts";
 import { RAPTORQ, type RaptorqRun } from "./scenes";
 import { RAPTORQ_SAY, symbolGrid } from "./views";
 
+/** The most repair symbols, and the most lost, the sliders allow. */
+const REPAIR_MAX = 16;
+const DROP_MAX = 16;
+
 export interface AtpInput {
   raptorq: RaptorqRun;
   engineBytes: number;
@@ -27,8 +31,8 @@ function fountain(o: AtpInput) {
       kind: "live",
       todo: `A ${RAPTORQ.bytes / 1024} KiB file in ${run.k} source symbols, plus repair symbols. Lose some`,
       className: "fig-raptorq",
-      body: `<div class="rq-dials">${range("drop", "Symbols lost", 0, 16, 1, RAPTORQ.drop, String(RAPTORQ.drop))}${range("repair", "Repair symbols sent", 0, 16, 1, RAPTORQ.repair, String(RAPTORQ.repair))}</div>
-<div class="rq-grid" data-out="grid" role="img" aria-label="The symbols sent: source and repair, some lost">${symbolGrid(run)}</div>
+      body: `<div class="rq-dials">${range("drop", "Symbols lost", 0, DROP_MAX, 1, RAPTORQ.drop, String(RAPTORQ.drop))}${range("repair", "Repair symbols sent", 0, REPAIR_MAX, 1, RAPTORQ.repair, String(RAPTORQ.repair))}</div>
+<div class="rq-grid" data-out="grid" data-slots="${run.k + REPAIR_MAX}" role="img" aria-label="${RAPTORQ_SAY.gridLabel(run)}">${symbolGrid(run, run.k + REPAIR_MAX)}</div>
 <div class="rq-rank"><span class="micro">Decoder rank</span><span class="rq-meter"><i data-out="meter" style="--w:${(run.rank.rank / run.rank.columns).toFixed(4)}"></i></span><b data-out="rank">${run.rank.rank} / ${run.rank.columns}</b></div>
 ${sized({ className: "rq-say", attrs: 'data-out="say" aria-live="polite"' }, RAPTORQ_SAY.verdict(run), [
   RAPTORQ_SAY.verdict({ ...run, recovered: false, received: 88, sent: 88, rank: { rank: 88, columns: 88, deficit: 88 }, detail: "InsufficientSymbols { received: 88, required: 88 }" }),

@@ -41,7 +41,7 @@ function close(o: CancelInput) {
       kind: "live",
       todo: "Cancel a region at any moment and read the timeline",
       className: "fig-close",
-      body: `<div class="close-ctl">${seg("ctarget", "Cancel", TARGETS, HERO.target)}${range("cat", "At", HERO.min, HERO.max, HERO.step, HERO.at, `${HERO.at} ms`)}</div>
+      body: `<div class="close-ctl">${seg("ctarget", "Region to cancel on the timeline", TARGETS, HERO.target)}${range("cat", "Cancel at", HERO.min, HERO.max, HERO.step, HERO.at, `${HERO.at} ms`)}</div>
 <div class="close-grid">
 <div class="gantt" data-out="gantt">${gantt(run)}</div>
 <ol class="proto" data-out="proto">${protocol(run)}</ol>
