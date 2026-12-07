@@ -1,0 +1,31 @@
+[package]
+name = "asup-web"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The website's in-browser engine: asupersync's deterministic lab runtime compiled to a WASI command that reads one JSON request on stdin and writes one JSON response on stdout. It exists to show the real runtime running in a browser."
+
+# A workspace of its own: the site's engine is not part of any product workspace. The asupersync copy
+# under target/ has a [workspace] of its own and must not be picked up as a member of this one.
+[workspace]
+exclude = ["target"]
+
+[[bin]]
+name = "asup-web"
+path = "src/main.rs"
+
+[dependencies]
+# build.sh exports a release tag of asupersync into target/asupersync-<tag>/, applies wasi.patch, and
+# points target/asupersync at it. Every wasm32 build must select exactly one browser profile; all of
+# them include `full-runtime`, which gates the lab. `deterministic-mode` (in this profile) stamps oracle
+# violation records with virtual instead of wall-clock time, so responses replay byte for byte.
+asupersync = { path = "target/asupersync", default-features = false, features = ["wasm-browser-deterministic"] }
+serde_json = "1.0"
+
+[profile.release]
+# "s" is ~23% smaller than 3 for this engine (15% after brotli) and costs little time.
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

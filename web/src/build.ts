@@ -1,0 +1,204 @@
+/**
+ * `bun run build`: the site in out/. Pages are rendered here; the facts are read from the asupersync
+ * repository; the engine runs here too, so every live figure opens on a run the lab runtime actually made.
+ */
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { atp } from "./atp";
+import * as facts from "./facts";
+import { guide, missing } from "./guide";
+import { home, homeNav } from "./home";
+import { origin, shell, type Shell } from "./layout";
+import {
+  budgetRequest,
+  exploreRequest,
+  heroRequest,
+  leakRequest,
+  raceRequest,
+  raptorqRequest,
+  seedsRequest,
+  superviseRequest,
+  type BudgetRun,
+  type ExploreRun,
+  type HeroRun,
+  type LeakRun,
+  type RaceRun,
+  type RaptorqRun,
+  type SeedsRun,
+  type SuperviseRun,
+} from "./scenes";
+import { engineStamp } from "./stamp";
+import { runWasi } from "./wasi";
+
+const root = resolve(import.meta.dir, "..");
+const out = join(root, "out");
+mkdirSync(out, { recursive: true });
+
+function emit(path: string, data: string | Uint8Array) {
+  const dest = join(out, path);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, data);
+}
+const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
+const versions = new Map<string, string>();
+/** Files moved under a hashed name (the fonts), by the address the sources use for them. */
+const renamed = new Map<string, string>();
+/** The address of a file in out/: its hashed name if it has one, else its path with its hash as a query. */
+function asset(file: string) {
+  const moved = renamed.get(file);
+  if (moved) return moved;
+  if (!versions.has(file)) versions.set(file, `${file}?v=${hash(readFileSync(join(out, file)))}`);
+  return versions.get(file)!;
+}
+/** Emits data under a name that carries its hash, and returns the address. Anything under /assets/ is cached for good. */
+function hashed(name: string, ext: string, data: string | Uint8Array) {
+  const path = `/assets/${name}-${hash(data)}.${ext}`;
+  emit(path, data);
+  return path;
+}
+
+/* ---------- The engine, run here first ---------- */
+const wasmPath = join(root, "engine/dist/asup-web.wasm");
+if (!existsSync(wasmPath)) throw Error("engine/dist/asup-web.wasm is missing; run `bun run engine`");
+const wasm = readFileSync(wasmPath);
+const module = new WebAssembly.Module(wasm);
+{
+  const stampPath = join(root, "engine/dist/asup-web.stamp");
+  const built = existsSync(stampPath) ? readFileSync(stampPath, "utf8").trim() : "";
+  const now = engineStamp();
+  if (built !== now) console.warn(`Warning: the engine was built from ${built || "(not recorded)"}; the sources are now ${now}. Run \`bun run engine\` to rebuild it.`);
+}
+let requests = 0;
+async function engine<T>(req: { op: string; [k: string]: unknown }): Promise<T> {
+  requests++;
+  const res = JSON.parse(await runWasi(module, JSON.stringify(req)));
+  if (res.error) throw Error(`engine ${req.op}: ${res.error}`);
+  return res as T;
+}
+const t0 = performance.now();
+const hero = await engine<HeroRun>(heroRequest());
+const race = await engine<RaceRun>(raceRequest());
+const leak = { correct: await engine<LeakRun>(leakRequest("correct")), leaky: await engine<LeakRun>(leakRequest("leaky")) };
+const explore = { bug: await engine<ExploreRun>(exploreRequest(false)), fixed: await engine<ExploreRun>(exploreRequest(true)) };
+const seeds = await engine<SeedsRun>(seedsRequest());
+const budget = await engine<BudgetRun>(budgetRequest());
+const supervise = {
+  one_for_one: await engine<SuperviseRun>(superviseRequest()),
+  one_for_all: await engine<SuperviseRun>(superviseRequest(undefined, "one_for_all")),
+};
+const raptorq = await engine<RaptorqRun>(raptorqRequest());
+console.log(`Engine ran ${requests} requests in ${(performance.now() - t0).toFixed(0)} ms.`);
+
+// The page's claims about the recorded runs, checked: a figure that says "all oracles passed" or "the lab
+// caught it" stops the build if the run says otherwise.
+if (!hero.report.oracles_passed) throw Error(`hero: an oracle failed: ${hero.report.oracles.filter((o) => !o.passed).map((o) => o.name).join(", ")}`);
+if (!hero.obligations.every((o) => o.state !== "leaked")) throw Error("hero: an obligation leaked");
+if (!leak.correct.report.oracles_passed) throw Error("leak: the correct variant failed an oracle");
+if (leak.leaky.report.oracles.find((o) => o.name === "obligation_leak")?.passed !== false) throw Error("leak: the leaky variant wasn't caught by obligation_leak");
+if (!explore.bug.failing || explore.fixed.failing) throw Error(`explore: expected the bug to fail and the fix to pass (${explore.bug.failing}, ${explore.fixed.failing})`);
+if (explore.fixed.search !== "SearchExhausted") throw Error(`explore: the fix's search ended ${explore.fixed.search}, not SearchExhausted`);
+if (!raptorq.recovered) throw Error("raptorq: the recorded decode failed");
+
+/* ---------- Scripts ---------- */
+const bundle = await Bun.build({
+  entrypoints: [join(root, "src/client/home.ts"), join(root, "src/client/worker.ts")],
+  target: "browser",
+  format: "esm",
+  splitting: true,
+  minify: process.env.AS_PROFILE !== "1",
+  naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
+});
+if (!bundle.success) throw new AggregateError(bundle.logs, "The client did not bundle");
+const entries: Record<string, string> = {};
+for (const file of bundle.outputs) {
+  const path = `/assets/${file.path.replace(/^\.?\//, "")}`;
+  if (file.kind === "entry-point") entries[path.includes("/worker-") ? "worker" : "home"] = path;
+  emit(path, new Uint8Array(await file.arrayBuffer()));
+}
+const config = {
+  wasm: hashed("asup-web", "wasm", wasm),
+  worker: entries.worker,
+  hero: hashed("hero", "json", JSON.stringify(hero)),
+};
+
+/* ---------- Files, before the pages that point at them ---------- */
+cpSync(join(root, "static"), out, { recursive: true });
+if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true });
+for (const [font, pkg, file] of [
+  ["inter-latin", "inter", "inter-latin-opsz-normal"],
+  ["inter-greek", "inter", "inter-greek-opsz-normal"],
+  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
+  ["mono-greek", "jetbrains-mono", "jetbrains-mono-greek-wght-normal"],
+] as const) {
+  const dir = join(root, "node_modules/@fontsource-variable", pkg);
+  renamed.set(`/fonts/${font}.woff2`, hashed(font, "woff2", readFileSync(join(dir, "files", `${file}.woff2`))));
+  emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
+}
+let css = readFileSync(join(out, "site.css"), "utf8");
+for (const [from, to] of renamed) {
+  if (!css.includes(`url(${from})`)) throw Error(`site.css no longer loads ${from}; update the font list in build.ts`);
+  css = css.replaceAll(`url(${from})`, `url(${to})`);
+}
+emit("site.css", css);
+const PATHS = ["/", "/start/", "/atp/"];
+emit("sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${PATHS.map((p) => `<url><loc>${origin}${p}</loc></url>`).join("")}</urlset>`);
+emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
+emit("_headers", "# Caching is set in worker.js.\n");
+
+/* ---------- Pages ---------- */
+const SHARE_ALT = {
+  home: "Asupersync: async Rust that finishes what it starts. A server region with two request regions, their tasks and obligations, cancelled and closed, with the run's trace hash beside the headline.",
+  start: "Asupersync, Get started: from cargo add to quiescence. Cargo.toml and the second step of the on-ramp, a JoinSet that joins everything it spawned.",
+  atp: "ATP on asupersync: file transfer over RaptorQ fountain codes. A grid of source and repair symbols with some lost, and the file recovered.",
+};
+const share = (name: keyof typeof SHARE_ALT): Shell["share"] => {
+  const at = (kind: "og" | "x") => {
+    const path = `/media/share/${name}-${kind}.jpg`;
+    const disk = join(root, path);
+    return existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : path;
+  };
+  return { og: at("og"), x: at("x"), alt: SHARE_ALT[name] };
+};
+const page = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, shell({ ...o, version: asset }));
+// The class is set before the first paint, so content waits for its entrance only where scripts run.
+const js = `<script>document.documentElement.classList.add("js")</script>`;
+const homeHead = `${js}<link rel="stylesheet" href="${asset("/home.css")}"><link rel="modulepreload" href="${entries.home}"><script type="application/json" id="as-config">${JSON.stringify(config)}</script><script type="module" src="${entries.home}" onerror="document.documentElement.classList.remove('js')"></script>`;
+page({
+  path: "/",
+  share: share("home"),
+  title: "Asupersync · Async Rust that finishes what it starts",
+  body: home({
+    engineBytes: wasm.length,
+    hero,
+    regions: { budget },
+    cancel: { run: hero, race },
+    obligations: { leak },
+    lab: { explore, seeds },
+    stack: { supervise },
+  }),
+  nav: homeNav,
+  head: homeHead,
+});
+page({
+  path: "/start/",
+  share: share("start"),
+  title: "Get started",
+  description: "Install asupersync, write a first program and climb the on-ramp: four complete programs from #[main] to a lab test that catches a leaked permit, plus the map from tokio.",
+  body: guide,
+  head: js,
+  solid: true,
+});
+page({
+  path: "/atp/",
+  share: share("atp"),
+  title: "ATP: file transfer over RaptorQ",
+  description: "ATP moves files over TCP, QUIC or RaptorQ-over-UDP with verified commits and transfers that resume after a crash. A fountain code decoding in your browser, and the measurements against rsync, wins and losses.",
+  body: atp({ raptorq, engineBytes: wasm.length }),
+  head: homeHead,
+  solid: true,
+});
+emit("404.html", shell({ path: "/404/", share: share("home"), title: "Page not found", body: missing, head: js, solid: true, missing: true, version: asset }));
+
+console.log(
+  `Built from asupersync ${facts.release.tag} and ${facts.head}: ${facts.fmt(facts.tests)} tests, ${facts.oracles.all.length} oracles, engine ${(wasm.length / 1e6).toFixed(1)} MB, hero trace ${hero.report.event_hash}.`,
+);
