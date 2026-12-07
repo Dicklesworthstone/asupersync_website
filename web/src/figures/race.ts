@@ -11,16 +11,19 @@ export default function race(root: HTMLElement) {
   async function go() {
     root.setAttribute("data-busy", "");
     out("say").innerHTML = RACE_SAY.running;
+    let res;
     try {
-      const res = await run(raceRequest(finish));
-      if (!res) return;
-      setHTML(out("lanes"), raceLanes(res.result));
-      out("say").innerHTML = RACE_SAY.done(res.result, res.ms);
+      res = await run(raceRequest(finish));
     } catch (error) {
       out("say").innerHTML = RACE_SAY.failed(problem(error));
-    } finally {
       root.removeAttribute("data-busy");
+      return;
     }
+    // Null: a newer run is out. It draws, and it clears the busy mark.
+    if (!res) return;
+    setHTML(out("lanes"), raceLanes(res.result));
+    out("say").innerHTML = RACE_SAY.done(res.result, res.ms);
+    root.removeAttribute("data-busy");
   }
   finish.forEach((_, i) =>
     slider(

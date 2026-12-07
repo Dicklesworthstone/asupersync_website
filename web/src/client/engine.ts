@@ -51,8 +51,9 @@ export function call<T = any>(request: { op: string; [k: string]: unknown }): Pr
 
 /**
  * Runs requests one after another per figure: a newer request replaces one still waiting, so dragging a
- * slider runs the engine for where it stopped, not for every value it passed. Returns null for a request
- * that was replaced before it ran.
+ * slider runs the engine for where it stopped, not for every value it passed. A request settles with null
+ * when a newer one was made before its result came back (whether it ran or not): only the newest result is
+ * ever drawn, and the figure stays busy until it is.
  */
 export function latest<T>() {
   let running = false;
@@ -63,9 +64,11 @@ export function latest<T>() {
     const job = queued;
     queued = null;
     try {
-      job.settle(await call<T>(job.request));
+      const res = await call<T>(job.request);
+      job.settle(queued ? null : res);
     } catch (error) {
-      job.fail(error instanceof Error ? error : Error(String(error)));
+      if (queued) job.settle(null);
+      else job.fail(error instanceof Error ? error : Error(String(error)));
     } finally {
       running = false;
       void pump();

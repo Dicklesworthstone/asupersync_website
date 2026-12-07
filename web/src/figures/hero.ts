@@ -2,7 +2,7 @@
  * The hero: a server whose region is cancelled, played through the region map. The page opens on the end of
  * the run the build recorded; the first time the hero is seen, that run plays from the start. Each control
  * runs the lab runtime in the engine and plays the new run; the trace hash says whether it matches one seen
- * before.
+ * before with the same inputs.
  */
 import { call, config, latest, warm } from "../client/engine";
 import { HERO_SAY, REGION_WORD, chipValues, lane, mapMarkup, oblPhase, regionPhase, span, strip, taskPhase } from "../heromap";
@@ -14,13 +14,16 @@ const playFor = (run: HeroRun) => Math.min(4200, Math.max(2200, (span(run) / 1e6
 
 export default function hero(root: HTMLElement) {
   const map = $(root, ".rmap");
-  const svg = $(root, ".curve svg").parentElement!;
+  // The console's trace strip: its <svg> is redrawn for each run, its label stays.
+  const curve = $(root, ".curve");
   const out = (name: string) => $(root, `[data-out="${name}"]`);
   const button = $<HTMLButtonElement>(root, "[data-again]");
   const mb = root.dataset.mb ?? "2";
   let target: CancelTarget = HERO.target;
   let at = HERO.at;
   let runs = 0;
+  /** Runs asked for and not yet settled: the hero stays busy until the last of them is drawn. */
+  let pending = 0;
   let frame = 0;
   let onScreen = true;
   new IntersectionObserver((list) => (onScreen = list.at(-1)!.isIntersecting)).observe(map);
@@ -59,14 +62,14 @@ export default function hero(root: HTMLElement) {
     setText(out("obl"), v.obl);
     setText(out("orc"), v.orc);
     setText(out("fp"), v.fp);
-    (svg.querySelector(".s-at") as SVGElement).style.transform = `translateX(${((t / total) * 300).toFixed(2)}px)`;
+    curve.querySelector<SVGElement>(".s-at")!.style.transform = `translateX(${((t / total) * 300).toFixed(2)}px)`;
   }
 
   /** Plays a run from virtual time 0 to its end, then leaves it there. */
   function play(run: HeroRun, then: () => void) {
     cancelAnimationFrame(frame);
     map.innerHTML = mapMarkup(run, 0);
-    svg.innerHTML = strip(run);
+    curve.querySelector("svg")!.outerHTML = strip(run);
     const total = span(run);
     if (reduced) {
       draw(run, total, true);
@@ -89,15 +92,15 @@ export default function hero(root: HTMLElement) {
     frame = requestAnimationFrame(step);
   }
 
-  function flag(text: string, tone: "" | "ok" | "busy") {
+  function flag(text: string, tone: "" | "ok" | "busy" | "bad") {
     const f = out("flag");
     setText(f, text);
     f.className = `flag${tone ? ` ${tone}` : ""}`;
   }
 
   // The recorded run plays once, the first time the hero is in view.
-  let recorded: HeroRun | undefined;
   seen(root, async () => {
+    let recorded: HeroRun;
     try {
       recorded = await getJson<HeroRun>(config.hero);
     } catch {
@@ -106,15 +109,19 @@ export default function hero(root: HTMLElement) {
     traces.set(key(HERO.target, HERO.at), { hash: recorded.report.event_hash, name: "the build" });
     // `data-played` marks that the recorded run is in hand (the smoke test waits for it). The run plays in
     // the first idle spell after load, so it never competes with the page's own first layout and paint;
-    // without requestIdleCallback the map keeps the end state the build wrote.
+    // without requestIdleCallback the map keeps the end state the build wrote. A visitor's own run, asked
+    // for before then, takes its place.
     const done = () => root.setAttribute("data-played", "");
-    if (runs > 0 || typeof requestIdleCallback !== "function") return done();
-    whenIdle(() => (runs === 0 && onScreen ? play(recorded!, done) : done()));
+    const quiet = () => runs === 0 && pending === 0;
+    if (!quiet() || typeof requestIdleCallback !== "function") return done();
+    whenIdle(() => (quiet() && onScreen ? play(recorded, done) : done()));
   });
 
   const run = latest<HeroRun>();
+  // Every change to a control asks for a run; `latest` drops the ones overtaken before their result is drawn,
+  // so the map always ends on what the controls say.
   async function go() {
-    if (blocked(button)) return;
+    pending++;
     hold(button, true);
     root.setAttribute("data-busy", "");
     out("runs").innerHTML = warm ? HERO_SAY.running : HERO_SAY.fetching(mb);
@@ -125,19 +132,23 @@ export default function hero(root: HTMLElement) {
       if (!res) return;
       const n = ++runs;
       const k = key(asked.target, asked.at);
+      const hash = res.result.report.event_hash;
       const before = traces.get(k);
-      const same = before && before.hash === res.result.report.event_hash ? before.name : null;
-      if (!before) traces.set(k, { hash: res.result.report.event_hash, name: `run ${n}` });
+      if (!before) traces.set(k, { hash, name: `run ${n}` });
+      const same = before && before.hash === hash ? before.name : null;
+      const differs = before && before.hash !== hash ? before.name : null;
       play(res.result, () => {
-        out("runs").innerHTML = HERO_SAY.done(n, res.ms, span(res.result), same);
-        flag(same ? "Same" : "New", same ? "ok" : "");
+        out("runs").innerHTML = HERO_SAY.done(n, res.ms, span(res.result), same, differs);
+        flag(same ? "Same" : differs ? "Differs" : "New", same ? "ok" : differs ? "bad" : "");
       });
     } catch (error) {
       out("runs").innerHTML = HERO_SAY.unloaded(problem(error));
-      flag("Failed", "");
+      flag("Failed", "bad");
     } finally {
-      hold(button, false);
-      root.removeAttribute("data-busy");
+      if (--pending === 0) {
+        hold(button, false);
+        root.removeAttribute("data-busy");
+      }
     }
   }
 
@@ -154,7 +165,10 @@ export default function hero(root: HTMLElement) {
       void go();
     },
   );
-  button.addEventListener("click", () => void go());
+  // The button is marked unavailable while a run is out; the controls above may still change the run.
+  button.addEventListener("click", () => {
+    if (!blocked(button)) void go();
+  });
   // Warm the engine when the visitor reaches for a control, so the first run doesn't wait for the download.
   root.querySelector(".console")?.addEventListener("pointerenter", () => void (warm || call({ op: "ping" }).catch(() => {})), { once: true });
 }

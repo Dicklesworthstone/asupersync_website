@@ -7,22 +7,29 @@ import { $, $$, problem, segmented, setHTML } from "./lib";
 export default function leak(root: HTMLElement) {
   const out = (name: string) => $(root, `[data-out="${name}"]`);
   const panels = $$<HTMLElement>(root, ".pair-panel");
+  /** The variant whose code and verdicts are on show: they change together, when a run comes back. */
+  let shown: LeakVariant = "correct";
   const run = latest<LeakRun>();
   async function go(variant: LeakVariant) {
-    for (const p of panels) p.hidden = p.dataset.panel !== variant;
     root.setAttribute("data-busy", "");
     out("say").innerHTML = LEAK_SAY.running;
+    let res;
     try {
-      const res = await run(leakRequest(variant));
-      if (!res) return;
-      setHTML(out("oracles"), oracleList(res.result));
-      out("say").innerHTML = LEAK_SAY.verdict(res.result);
-      root.dataset.variant = variant;
+      res = await run(leakRequest(variant));
     } catch (error) {
       out("say").innerHTML = LEAK_SAY.failed(problem(error));
-    } finally {
+      // The code and verdicts on show are still the last variant's, and the control says so again.
+      seg.set(shown);
       root.removeAttribute("data-busy");
+      return;
     }
+    // Null: a newer run is out. It draws, and it clears the busy mark.
+    if (!res) return;
+    shown = variant;
+    for (const p of panels) p.hidden = p.dataset.panel !== variant;
+    setHTML(out("oracles"), oracleList(res.result));
+    out("say").innerHTML = LEAK_SAY.verdict(res.result);
+    root.removeAttribute("data-busy");
   }
-  segmented(root, "variant", (v) => void go(v as LeakVariant));
+  const seg = segmented(root, "variant", (v) => void go(v as LeakVariant));
 }

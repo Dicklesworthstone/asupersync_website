@@ -12,16 +12,19 @@ export default function supervise(root: HTMLElement) {
   async function go() {
     root.setAttribute("data-busy", "");
     out("say").innerHTML = SUPERVISE_SAY.running;
+    let res;
     try {
-      const res = await run(superviseRequest(failures, policy));
-      if (!res) return;
-      setHTML(out("rows"), generations(res.result));
-      out("say").innerHTML = SUPERVISE_SAY.done(res.result, res.ms);
+      res = await run(superviseRequest(failures, policy));
     } catch (error) {
       out("say").innerHTML = SUPERVISE_SAY.failed(problem(error));
-    } finally {
       root.removeAttribute("data-busy");
+      return;
     }
+    // Null: a newer run is out. It draws, and it clears the busy mark.
+    if (!res) return;
+    setHTML(out("rows"), generations(res.result));
+    out("say").innerHTML = SUPERVISE_SAY.done(res.result, res.ms);
+    root.removeAttribute("data-busy");
   }
   segmented(root, "policy", (v) => {
     policy = v as Policy;

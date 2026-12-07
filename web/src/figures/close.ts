@@ -12,17 +12,20 @@ export default function close(root: HTMLElement) {
   async function go() {
     root.setAttribute("data-busy", "");
     out("say").innerHTML = CLOSE_SAY.running;
+    let res;
     try {
-      const res = await run(heroRequest(target, at));
-      if (!res) return;
-      setHTML(out("gantt"), gantt(res.result));
-      setHTML(out("proto"), protocol(res.result));
-      out("say").innerHTML = CLOSE_SAY.done(res.result, res.ms);
+      res = await run(heroRequest(target, at));
     } catch (error) {
       out("say").innerHTML = CLOSE_SAY.failed(problem(error));
-    } finally {
       root.removeAttribute("data-busy");
+      return;
     }
+    // Null: a newer run is out. It draws, and it clears the busy mark.
+    if (!res) return;
+    setHTML(out("gantt"), gantt(res.result));
+    setHTML(out("proto"), protocol(res.result));
+    out("say").innerHTML = CLOSE_SAY.done(res.result, res.ms);
+    root.removeAttribute("data-busy");
   }
   segmented(root, "ctarget", (v) => {
     target = v as CancelTarget;

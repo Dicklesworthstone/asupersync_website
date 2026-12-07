@@ -90,7 +90,9 @@ function regionBox(run: HeroRun, r: HeroRegion, total: number, t: number, depth:
   // A server's own tasks go above and below its requests: the first above, the rest below.
   const [lead, ...rest] = depth === 0 ? tasks : [];
   const rows = (ks: HeroTask[]) => (ks.length ? `<ul class="tks">${ks.map((k) => taskRow(run, k, total, t)).join("")}</ul>` : "");
-  return `<div class="rg lv${depth}" data-region="${r.id}" data-st="${phase}"${cancelled ? " data-cxl" : ""}><header><span class="rg-name">${esc(r.name)}</span><span class="rg-st">${REGION_WORD[phase]}</span></header>${
+  // "cancelled" is always there, out of sight until the region is; home.css sets it as a tag on the
+  // region's top border, out of the header's flow, so a cancel landing never moves or widens anything.
+  return `<div class="rg lv${depth}" data-region="${r.id}" data-st="${phase}"${cancelled ? " data-cxl" : ""}><header><span class="rg-name">${esc(r.name)}</span><span class="rg-cxl">cancelled</span><span class="rg-st">${REGION_WORD[phase]}</span></header>${
     depth === 0
       ? `${rows(lead ? [lead] : [])}${kids.length ? `<div class="rg-kids">${kids.map((x) => regionBox(run, x, total, t, depth + 1)).join("")}</div>` : ""}${rows(rest)}`
       : rows(tasks)
@@ -147,11 +149,14 @@ export const HERO_SAY = {
   },
   running: "Running it in the lab runtime…",
   fetching: (mb: string) => `Downloading the runtime (${mb} MB) for the first run…`,
-  done(n: number, engineMs: number, virtualNs: number, seen: string | null) {
+  /** `seen`: the earlier run with these inputs whose trace this one matched; `differs`: one it didn't. */
+  done(n: number, engineMs: number, virtualNs: number, seen: string | null, differs: string | null = null) {
     const head = `<b>Run ${n} in this tab:</b> ${engineMs < 10 ? engineMs.toFixed(1) : Math.round(engineMs)} ms of real time for ${shownTime(virtualNs)} of virtual time.`;
-    return seen ? `${head} <span class="same">Same trace as ${seen}, bit for bit.</span>` : `${head} A new trace. Run it again: it repeats exactly.`;
+    if (seen) return `${head} <span class="same">Same trace as ${seen}, bit for bit.</span>`;
+    if (differs) return `${head} <span class="diff">A different trace from ${differs}, with the same inputs.</span>`;
+    return `${head} A new trace. Run it again: it repeats exactly.`;
   },
-  unloaded: (why: string) => `The runtime didn't load: ${esc(why)} Reload the page to try again.`,
+  unloaded: (why: string) => `The runtime didn't load: ${esc(why.trim().replace(/[^.!?]$/, "$&."))} Try again; if it keeps failing, reload the page.`,
 };
 
 /** What the readouts say at virtual time t. */

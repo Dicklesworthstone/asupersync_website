@@ -7,6 +7,7 @@
 import { lane, oblPhase, span, under } from "./heromap";
 import type { HeroRegion, HeroRun } from "./scenes";
 import { shownTime } from "./scenes";
+import { count } from "./views";
 
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const v = (x: number) => x.toFixed(4);
@@ -31,7 +32,8 @@ export function ticks(total: number) {
   const step = [10, 20, 25, 50, 100, 200, 250, 500, 1000].find((s) => totalMs / s <= 6) ?? 1000;
   const out: number[] = [];
   for (let t = 0; t <= totalMs + 1e-9; t += step) out.push(t);
-  return out.map((t) => ({ at: (t * 1e6) / total, label: `${t}` }));
+  // A tick within the last tenth would run into the axis's "ms".
+  return out.map((t) => ({ at: (t * 1e6) / total, label: `${t}` })).filter((t) => t.at <= 0.9);
 }
 
 export function gantt(run: HeroRun) {
@@ -59,8 +61,7 @@ export function gantt(run: HeroRun) {
       );
     }
   }
-  const cancels = run.regions.filter((r) => r.cancel_requested !== null);
-  const at = cancels.length ? Math.min(...cancels.map((r) => r.cancel_requested!)) : null;
+  const at = cancelled(run)?.cancel_requested ?? null;
   return `<div class="g-plot"><ol class="g-rows">${rows.join("")}</ol>${
     at !== null ? `<i class="g-cancel${f(at) > 0.55 ? " flip" : ""}" style="--a:${v(f(at))}"><span>cancel at ${shownTime(at)}</span></i>` : ""
   }<div class="g-axis" aria-hidden="true">${ticks(total)
@@ -68,10 +69,18 @@ export function gantt(run: HeroRun) {
     .join("")}<em>ms</em></div></div>`;
 }
 
+/**
+ * The region the cancel was aimed at: the topmost one with a request (its descendants inherit it), or none
+ * when nothing was cancelled or the cancel came after the region had already closed.
+ */
+export function cancelled(run: HeroRun) {
+  return run.regions.find((r) => r.cancel_requested !== null && run.regions.find((p) => p.id === r.parent)?.cancel_requested == null);
+}
+
 /** What the timeline figure says under the plot. */
 export const CLOSE_SAY = {
   done(run: HeroRun, engineMs: number | null) {
-    const t = run.regions.find((r) => r.cancel_requested !== null);
+    const t = cancelled(run);
     const when = engineMs === null ? "Recorded when this page was built" : `Ran in ${engineMs < 10 ? engineMs.toFixed(1) : Math.round(engineMs)} ms`;
     return t
       ? `<b>${when}:</b> ${esc(t.name)} cancelled at ${shownTime(t.cancel_requested!)}, closed at ${shownTime(t.closed ?? 0)}.`
@@ -81,34 +90,44 @@ export const CLOSE_SAY = {
   failed: (why: string) => `The runtime didn't answer: ${esc(why)}`,
 };
 
-/** The protocol as it played out for the cancelled region: five rows, the same five every run. */
+/**
+ * The protocol as it played out for the cancelled region: five rows, the same five every run, each a line or
+ * two (the figure keeps room for two), counting only what the cancel reached: the tasks under the region
+ * still running when it came, and the obligations they held then.
+ */
 export function protocol(run: HeroRun) {
-  const target = run.regions.find((r) => r.cancel_requested !== null);
-  const tasks = target ? run.tasks.filter((k) => k.cancel_requested !== null) : [];
-  const aborted = run.obligations.filter((o) => o.state === "aborted").length;
-  const committed = run.obligations.filter((o) => o.state === "committed").length;
-  const leaked = run.obligations.filter((o) => o.state === "leaked").length;
+  const target = cancelled(run);
   const passed = run.report.oracles.filter((o) => o.passed).length;
-  const lastDone = tasks.length ? Math.max(...tasks.map((k) => k.completed)) : null;
-  const fins = target ? (run.finalizers ?? []).filter((z) => under(run, z.region, target.id)) : [];
-  const rows: [string, string, string][] = target
-    ? [
-        ["Request", shownTime(target.cancel_requested!), `${target.name} and everything under it: ${tasks.length} tasks`],
-        ["Drain", lastDone !== null ? shownTime(lastDone) : "—", `each task saw it, resolved what it held and returned: ${aborted} obligations aborted, ${committed} committed`],
-        [
-          "Finalize",
-          fins.length ? shownTime(Math.max(...fins.map((z) => z.end))) : shownTime(target.closed ?? 0),
-          fins.length ? `${fins.length} finalizers ran, masked from the cancel: ${[...new Set(fins.map((z) => z.name))].join(", ")}` : "the region's finalizers ran after its last task",
-        ],
-        ["Close", shownTime(target.closed ?? 0), leaked ? `${leaked} obligations leaked` : "no task, obligation or child region left"],
-        ["Check", `${passed}/${run.report.oracles.length}`, run.report.oracles_passed ? "oracles passed, the protocol oracle among them" : "oracles failed"],
-      ]
-    : [
-        ["Request", "—", "nothing was cancelled"],
-        ["Drain", "—", "every task finished its own work"],
-        ["Finalize", shownTime(run.regions.find((r) => r.name === "server")?.closed ?? 0), "finalizers ran as each region closed"],
-        ["Close", shownTime(run.regions.find((r) => r.name === "server")?.closed ?? 0), `${committed} obligations committed, none left open`],
-        ["Check", `${passed}/${run.report.oracles.length}`, run.report.oracles_passed ? "oracles passed" : "oracles failed"],
-      ];
-  return rows.map(([step, when, what]) => `<li><b>${step}</b><span class="num">${when}</span><span>${esc(what)}</span></li>`).join("");
+  const check: [string, string, string] = [
+    "Check",
+    `${passed}/${run.report.oracles.length}`,
+    run.report.oracles_passed ? "every oracle passed, the cancel protocol's among them" : `${count(run.report.oracles.length - passed, "oracle")} failed`,
+  ];
+  const server = run.regions.find((r) => r.name === "server");
+  if (!target) {
+    const committed = run.obligations.filter((o) => o.state === "committed").length;
+    return rows([
+      ["Request", "—", "nothing was cancelled, or the cancel came after its region had closed"],
+      ["Drain", "—", "every task finished its own work"],
+      ["Finalize", shownTime(server?.closed ?? 0), "each region's finalizers ran after its last task"],
+      ["Close", shownTime(server?.closed ?? 0), `${count(committed, "obligation")} committed, none left open`],
+      check,
+    ]);
+  }
+  const at = target.cancel_requested!;
+  const tasks = run.tasks.filter((k) => under(run, k.region, target.id) && k.cancel_requested !== null);
+  const held = run.obligations.filter((o) => tasks.some((k) => k.id === o.task) && o.reserved <= at && o.resolved >= at);
+  const aborted = held.filter((o) => o.state === "aborted").length;
+  const leaked = held.filter((o) => o.state === "leaked").length;
+  const fins = (run.finalizers ?? []).filter((z) => under(run, z.region, target.id));
+  const drained = tasks.length ? Math.max(...tasks.map((k) => k.completed)) : at;
+  return rows([
+    ["Request", shownTime(at), `to ${target.name} and every task in it: ${count(tasks.length, "task")} still running`],
+    ["Drain", shownTime(drained), `each saw it and resolved what it held: ${aborted} of ${count(held.length, "obligation")} aborted`],
+    ["Finalize", shownTime(fins.length ? Math.max(...fins.map((z) => z.end)) : (target.closed ?? 0)), `${count(fins.length, "finalizer")} ran, masked from the cancel`],
+    ["Close", shownTime(target.closed ?? 0), leaked ? `${count(leaked, "obligation")} leaked` : "no task, obligation or child region left"],
+    check,
+  ]);
 }
+const rows = (list: [string, string, string][]) =>
+  list.map(([step, when, what]) => `<li><b>${step}</b><span class="num">${when}</span><span>${esc(what)}</span></li>`).join("");

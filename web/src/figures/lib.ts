@@ -76,13 +76,15 @@ export async function getJson<T>(url: string): Promise<T> {
   return data;
 }
 
-/** Wires a segmented control: clicking a button presses it and reports its value. */
+/**
+ * Wires a segmented control: clicking a button presses it and reports its value. Clicking the one already
+ * pressed reports it again, so a run that failed can be retried without choosing something else first.
+ */
 export function segmented(root: ParentNode, name: string, on: (value: string) => void) {
   const group = $(root, `[data-seg="${name}"]`);
   const buttons = $$<HTMLButtonElement>(group, "button");
   for (const b of buttons)
     b.addEventListener("click", () => {
-      if (b.getAttribute("aria-pressed") === "true") return;
       for (const o of buttons) o.setAttribute("aria-pressed", String(o === b));
       on(b.dataset.v!);
     });
