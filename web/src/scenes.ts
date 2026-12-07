@@ -47,7 +47,7 @@ export const TARGETS: [CancelTarget, string][] = [
   ["server", "the server"],
   ["none", "nothing"],
 ];
-export const HERO = { target: "server" as CancelTarget, at: 120, seed: 7, min: 0, max: 400, step: 10 };
+export const HERO = { target: "server" as CancelTarget, at: 120, seed: 7, min: 10, max: 400, step: 10 };
 export const heroRequest = (target: CancelTarget = HERO.target, at = HERO.at, seed = HERO.seed) => ({
   op: "hero",
   seed,
@@ -196,7 +196,8 @@ export interface SeedsRun {
 }
 
 /* ---------- Budgets meet ---------- */
-export const BUDGET = { outer: 100, inner: 300, work: 500, quota: 0, min: 20, max: 500, step: 10 };
+/** The work takes 500 ms; deadlines go past it, so a run can finish inside both. */
+export const BUDGET = { outer: 100, inner: 300, work: 500, quota: 0, min: 20, max: 600, step: 10 };
 export const budgetRequest = (outer = BUDGET.outer, inner = BUDGET.inner, quota = BUDGET.quota, work = BUDGET.work) => ({
   op: "budget",
   outer_ms: outer,
@@ -209,7 +210,8 @@ export interface BudgetRun {
     start_ns: number;
     outer_deadline_ns: number;
     inner_deadline_ns: number;
-    meet: string;
+    /** `Budget::meet` of the two regions' budgets: the tighter deadline and poll quota (null where there is none). */
+    meet: { deadline_ns: number | null; poll_quota: number | null };
     worker: {
       effective_deadline_ns: number | null;
       effective_poll_quota: number | null;
@@ -217,7 +219,6 @@ export interface BudgetRun {
       ended_ns: number;
       completed: boolean;
       cancel_kind: string | null;
-      error: string | null;
     };
   };
   notes: Note[];
@@ -243,7 +244,7 @@ export interface SuperviseRun {
     escalations: number;
     children: { name: string; generation: number; task: string; region: string; outcome: string; completed_ns: number }[];
     /** Every generation of every child, in start order. */
-    generations: { name: string; generation: number; task: string; start: number; end: number; outcome: "ok" | "err" | "cancelled" }[];
+    generations: { name: string; generation: number; task: string; start: number; end: number; outcome: "ok" | "err" | "cancelled" | "panicked" }[];
   };
   notes: Note[];
   report: Report;

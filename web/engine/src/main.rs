@@ -6,9 +6,9 @@
 //!
 //! ```text
 //! {"op":"ping"}       {"ok":true}: lets the page instantiate (warm) the module before a real run
-//! {"op":"hero"}       a server region with two request regions; one is cancelled mid-flight
-//! {"op":"race"}       race_all_scoped over three replicas, each with a child holding an obligation
-//! {"op":"explore"}    every schedule of a lost update, the failing ones, and an exact replay
+//! {"op":"hero"}       a server region with two request regions; the visitor cancels one region
+//! {"op":"race"}       race_all_scoped over replicas, each with a child holding an obligation
+//! {"op":"explore"}    every schedule of a lost update, the failing ones, and a replay from a receipt
 //! {"op":"seeds"}      one program under N seeds: interleavings, fingerprints, replay from a receipt
 //! {"op":"leak"}       a cancel path that forgets an obligation, caught by the oracles, and the fix
 //! {"op":"budget"}     nested deadlines and poll quotas: the tighter one wins
@@ -17,26 +17,33 @@
 //! ```
 //!
 //! Every mechanism is asupersync's own; this file arranges workloads and serializes what the runtime
-//! reports. Times in responses are integer nanoseconds of virtual time (`t`, `*_ns`, ...), except
-//! `engine_ms` and other `*_ms` keys, which are wall-clock milliseconds. Errors come back as
-//! `{"error": "..."}`. A panic aborts the module (wasm32-wasip1 has no unwinding), so nothing here
-//! relies on catching one.
+//! reports. Times in responses are integer nanoseconds of virtual time since the run started (`t`,
+//! `*_ns`, ...). Keys ending in `_ms` are milliseconds: the request's own inputs, echoed (virtual
+//! time), and `engine_ms`, `explore_ms`, `replay_ms`, `sweep_ms`, `encode_ms` and `decode_ms`, the
+//! only wall-clock values; everything else is the same on every run of the same request.
+//!
+//! Every input is checked. A missing field takes its default; anything else outside its stated range
+//! is refused with `{"error": "..."}`, except the hero's `cancel_ms`, which is clamped and echoed as
+//! run, so a response always describes the run that was made. The ranges also bound each run's time
+//! and memory. A panic aborts the module
+//! (wasm32-wasip1 has no unwinding), so nothing here relies on catching one.
 //!
 //! The page shows some of this code verbatim: the lines between `// site:begin <name>` and
 //! `// site:end`, without those between `// site:skip` and `// site:resume`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::io::{Read, Write};
-use std::pin::Pin;
+use std::ops::RangeInclusive;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use asupersync::channel::mpsc;
+use asupersync::channel::{mpsc, oneshot};
 use asupersync::cx::{ChildRegion, ChildRegionSpec, Cx, RaceFactory, Scope, ScopedRaceAllStop};
 use asupersync::lab::runtime::{
     ForcedSchedule, ForcedScheduleDecodeLimits, ForcedScheduleLimits, ForcedScheduleReport,
@@ -49,7 +56,8 @@ use asupersync::raptorq::decoder::{InactivationDecoder, ReceivedSymbol};
 use asupersync::raptorq::systematic::SystematicEncoder;
 use asupersync::record::{ObligationAbortReason, ObligationKind};
 use asupersync::runtime::obligation_mailbox::ObligationAdmissionError;
-use asupersync::runtime::{RuntimeState, SpawnError, TaskHandle, yield_now};
+use asupersync::runtime::spawn_mailbox::SPAWN_ID_GENERATION_TAG;
+use asupersync::runtime::{JoinError, RuntimeState, SpawnError, TaskHandle, yield_now};
 use asupersync::supervision::{
     BackoffStrategy, ChildSpec, ManagedChildBinding, ManagedGeneration, ManagedRestartMode,
     RestartPolicy, SupervisionConfig, SupervisorBuilder,
@@ -92,7 +100,10 @@ fn main() {
 }
 
 fn run(request: &Value) -> Out {
-    match request["op"].as_str().unwrap_or("") {
+    let Some(op) = request.get("op").and_then(Value::as_str) else {
+        return Err(Fail("a request is a JSON object with an \"op\" string".into()));
+    };
+    match op {
         "ping" => Ok(json!({ "ok": true })),
         "hero" => hero(request),
         "race" => race(request),
@@ -106,11 +117,60 @@ fn run(request: &Value) -> Out {
     }
 }
 
-/* ---------- small helpers ---------- */
+/* ---------- inputs ---------- */
 
-fn u64_or(request: &Value, key: &str, default: u64) -> u64 {
-    request[key].as_u64().unwrap_or(default)
+/// The largest whole number a page can send exactly (JavaScript's `Number.MAX_SAFE_INTEGER`).
+const MAX_EXACT: u64 = (1 << 53) - 1;
+
+/// A whole-number field: `default` when absent, otherwise a number in `range`.
+fn uint(request: &Value, key: &str, default: u64, range: RangeInclusive<u64>) -> Result<u64, Fail> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_u64().filter(|n| range.contains(n)).ok_or_else(|| {
+            Fail(format!("{key} must be a whole number from {} to {}, not {value}", range.start(), range.end()))
+        }),
+    }
 }
+
+/// A whole-number field clamped into `range`: `default` when absent; anything but a whole number is
+/// refused. The response must echo the clamped value, the one the run used.
+fn clamped(request: &Value, key: &str, default: u64, range: RangeInclusive<u64>) -> Result<u64, Fail> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => match (value.as_u64(), value.as_i64()) {
+            (Some(n), _) => Ok(n.clamp(*range.start(), *range.end())),
+            (None, Some(_below_zero)) => Ok(*range.start()),
+            _ => Err(Fail(format!("{key} must be a whole number, not {value}"))),
+        },
+    }
+}
+
+/// The run's seed: any whole number the page can send exactly.
+fn seed_of(request: &Value, default: u64) -> Result<u64, Fail> {
+    uint(request, "seed", default, 0..=MAX_EXACT)
+}
+
+/// A true/false field: `default` when absent.
+fn flag(request: &Value, key: &str, default: bool) -> Result<bool, Fail> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(value) => Err(Fail(format!("{key} must be true or false, not {value}"))),
+    }
+}
+
+/// A field that names one of `allowed`; the first is the default.
+fn choice(request: &Value, key: &str, allowed: &[&'static str]) -> Result<&'static str, Fail> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(allowed[0]),
+        Some(value) => value
+            .as_str()
+            .and_then(|s| allowed.iter().copied().find(|a| *a == s))
+            .ok_or_else(|| Fail(format!("{key} must be one of {}, not {value}", allowed.join(", ")))),
+    }
+}
+
+/* ---------- small helpers ---------- */
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -124,6 +184,15 @@ fn debug_kind(reason: &CancelReason) -> String {
     format!("{:?}", reason.kind)
 }
 
+/// Every run's trace buffer. The input ranges keep the busiest run (a 10 000-poll quota) well inside
+/// it, so the tables below always see the whole trace.
+const TRACE_CAPACITY: usize = 1 << 16;
+
+/// A lab configuration for the timed scenarios: virtual time jumps to the next timer when idle.
+fn timed(seed: u64) -> LabConfig {
+    LabConfig::new(seed).with_auto_advance().trace_capacity(TRACE_CAPACITY)
+}
+
 /// Virtual time starts here instead of at zero, and every response reports times relative to it.
 /// Some cancel reasons the runtime builds itself (`CancelReason::user`, and the lab's close reason
 /// for owned child regions) carry a placeholder stamp of 1 s, "never earlier than" which the lab
@@ -131,19 +200,34 @@ fn debug_kind(reason: &CancelReason) -> String {
 const ORIGIN_NS: u64 = 1_000_000_000;
 
 /// Labels for runtime ids: asupersync's own `T4` / `R2` / `O1`, plus `.g` when the arena slot has
-/// been reused (generation g > 0), so a recycled slot never merges two tasks into one row.
-fn label(prefix: char, raw: u64) -> String {
-    let (index, generation) = (raw as u32, (raw >> 32) as u32);
-    if generation == 0 { format!("{prefix}{index}") } else { format!("{prefix}{index}.{generation}") }
+/// been reused (generation g > 0), so a recycled slot never merges two tasks into one row. A task
+/// still in the spawn mailbox has a provisional id whose generation carries
+/// `SPAWN_ID_GENERATION_TAG`; it is labelled `T~n`, since its index is a mailbox counter, not a slot.
+fn label(prefix: char, (index, generation): (u32, u32)) -> String {
+    if generation & SPAWN_ID_GENERATION_TAG != 0 {
+        format!("{prefix}~{index}")
+    } else if generation == 0 {
+        format!("{prefix}{index}")
+    } else {
+        format!("{prefix}{index}.{generation}")
+    }
+}
+/// An id's (index, generation): `as_u64` packs the generation above the index.
+fn parts(raw: u64) -> (u32, u32) {
+    (raw as u32, (raw >> 32) as u32)
 }
 fn tid(id: TaskId) -> String {
-    label('T', id.as_u64())
+    label('T', parts(id.as_u64()))
 }
 fn rid(id: RegionId) -> String {
-    label('R', id.as_u64())
+    label('R', parts(id.as_u64()))
 }
 fn oid(id: ObligationId) -> String {
-    label('O', id.as_u64())
+    label('O', parts(id.as_u64()))
+}
+/// A dispatch record's task (a `CompactTaskId`, whose `unpack` gives index and generation).
+fn dispatch_tid(index_generation: (u32, u32)) -> String {
+    label('T', index_generation)
 }
 
 fn rel(t: Time) -> u64 {
@@ -176,6 +260,29 @@ async fn join_all(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>
     .await;
 }
 
+/// Run `work` to its end, polling `side` alongside it (first, at every wake); `side` is dropped if it
+/// has not finished by then. Returns whether `side` finished (plumbing, not a figure).
+async fn alongside(work: impl Future<Output = ()>, side: impl Future<Output = ()>) -> bool {
+    let (mut work, mut side) = (pin!(work), pin!(side));
+    let mut side_done = false;
+    std::future::poll_fn(|task| {
+        if !side_done {
+            side_done = side.as_mut().poll(task).is_ready();
+        }
+        if work.as_mut().poll(task).is_ready() { Poll::Ready(side_done) } else { Poll::Pending }
+    })
+    .await
+}
+
+/// `future`, counting into `polls` each time the runtime polls it (plumbing, not a figure).
+fn counting_polls<F: Future>(polls: Arc<AtomicU32>, future: F) -> impl Future<Output = F::Output> {
+    let mut future = Box::pin(future);
+    std::future::poll_fn(move |task| {
+        polls.fetch_add(1, Ordering::SeqCst);
+        future.as_mut().poll(task)
+    })
+}
+
 /* ---------- the shared ledger: notes and names written from inside tasks ---------- */
 
 #[derive(Default)]
@@ -183,7 +290,7 @@ struct Ledger {
     notes: StdMutex<Vec<Value>>,
     /// "T4" / "R2" -> the scenario's own name for that task or region.
     names: StdMutex<BTreeMap<String, String>>,
-    /// Task -> what it returned: ok, err or cancelled.
+    /// Task -> how it ended: ok, err, cancelled or panicked.
     outcomes: StdMutex<BTreeMap<String, String>>,
     /// Region finalizers that ran: {id, region, name, start, end}.
     finalizers: StdMutex<Vec<Value>>,
@@ -210,7 +317,8 @@ impl Ledger {
         self.name(tid(cx.task_id()), name);
         self.note(cx, "start", None);
     }
-    /// A task records what it returns, and returns it.
+    /// A task notes what it returns, and returns it. (Where a task is joined, `join_task` records
+    /// the runtime's verdict as its outcome.)
     fn finish(&self, cx: &Cx, outcome: &'static str) -> &'static str {
         lock(&self.outcomes).insert(tid(cx.task_id()), outcome.to_string());
         self.note(cx, "done", Some(outcome.to_string()));
@@ -271,6 +379,11 @@ enum Mode<'a> {
     Replay(&'a ForcedSchedule),
 }
 
+/// Bounds for recording and replaying receipts: far above anything these workloads dispatch.
+const MAX_DISPATCHES: usize = 1 << 16;
+const FORCED_LIMITS: ForcedScheduleLimits = ForcedScheduleLimits::new(MAX_DISPATCHES, 1 << 20);
+const DECODE_LIMITS: ForcedScheduleDecodeLimits = ForcedScheduleDecodeLimits::new(1 << 20, MAX_DISPATCHES, 1 << 22);
+
 /// A fresh `LabRuntime` with `body` as its root task, the way
 /// `lab::run_async_under_lab_with_config` sets one up, but without its panic-on-failure contract.
 /// With `at_origin`, virtual time starts at `ORIGIN_NS`.
@@ -302,7 +415,7 @@ fn finish<T>(mut lab: LabRuntime, mut handle: TaskHandle<T>, mode: Mode<'_>) -> 
     let report = match mode {
         Mode::Plain => lab.run_until_quiescent_with_report(),
         Mode::Record => {
-            lab.start_forced_schedule_recording(1 << 16)
+            lab.start_forced_schedule_recording(MAX_DISPATCHES)
                 .map_err(|e| Fail(format!("record: {e:?}")))?;
             let report = lab.run_until_quiescent_with_report();
             schedule = Some(
@@ -313,7 +426,7 @@ fn finish<T>(mut lab: LabRuntime, mut handle: TaskHandle<T>, mode: Mode<'_>) -> 
         }
         Mode::Replay(recorded) => {
             replayed = Some(
-                lab.run_forced_schedule(recorded, ForcedScheduleLimits::new(1 << 16, 1 << 20))
+                lab.run_forced_schedule(recorded, FORCED_LIMITS)
                     .map_err(|e| Fail(format!("replay: {e:?}")))?,
             );
             lab.report()
@@ -333,6 +446,15 @@ where
 {
     let (lab, handle) = start_lab(config, at_origin, body)?;
     finish(lab, handle, Mode::Plain)
+}
+
+/// The root task's value, or an error naming the scenario.
+fn output<T, E: Display>(op: &str, output: Option<Result<T, E>>) -> Result<T, Fail> {
+    match output {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(e)) => Err(Fail(format!("{op}: {e}"))),
+        None => Err(Fail(format!("{op}: the root task did not finish"))),
+    }
 }
 
 fn report_json(report: &LabRunReport, origin: u64) -> Value {
@@ -421,6 +543,14 @@ fn event_json(e: &TraceEvent, origin: u64) -> Value {
 /// The lifecycle kinds a figure draws; scheduling and timer bookkeeping are left out.
 fn lifecycle_kind(kind: &str) -> bool {
     !matches!(kind, "poll" | "schedule" | "wake" | "yield" | "timer_scheduled" | "timer_fired" | "timer_cancelled")
+}
+
+fn lifecycle_events(events: &[TraceEvent]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|e| lifecycle_kind(&e.kind.to_string()))
+        .map(|e| event_json(e, ORIGIN_NS))
+        .collect()
 }
 
 /* ---------- tables derived from the trace ---------- */
@@ -583,49 +713,42 @@ const FINALIZERS: [(&str, &str, u64); 3] = [
 ];
 
 fn hero(request: &Value) -> Out {
-    let seed = u64_or(request, "seed", 7);
-    let cancel_ms = u64_or(request, "cancel_ms", 120).clamp(1, 2_000);
-    let cancel = request["cancel"].as_str().unwrap_or("request-2");
+    let seed = seed_of(request, 7)?;
+    // Clamped, like a slider; `cancel_ms` in the response is the time the run used.
+    let cancel_ms = clamped(request, "cancel_ms", 120, 0..=2_000)?;
+    let cancel = choice(request, "cancel", &["request-2", "request-1", "server", "none"])?;
     let target = match cancel {
-        "none" => Target::None,
         "server" => Target::Server,
         "request-1" => Target::Request1,
         "request-2" => Target::Request2,
-        other => return Err(Fail(format!("cancel must be request-2, server or none, not {other:?}"))),
+        _ => Target::None,
     };
     let ledger = Arc::new(Ledger::default());
     let requests: Requests = Arc::default();
-    let config = LabConfig::new(seed).with_auto_advance().trace_capacity(1 << 16);
+    let (ready, ready_rx) = oneshot::channel::<()>();
     let (l, r) = (Arc::clone(&ledger), Arc::clone(&requests));
-    let (mut lab, handle) = start_lab(config, true, move |cx| hero_body(cx, l, r, target, cancel_ms))?;
+    let (mut lab, handle) = start_lab(timed(seed), true, move |cx| hero_body(cx, l, r, ready_rx, target, cancel_ms))?;
 
-    // Run the opening instant (regions opened, tasks spawned, everyone waiting on a timer), then give
-    // each region an async finalizer with `RuntimeState::register_async_finalizer`, the call
-    // `Scope::defer_async` makes. The runtime runs it when the region finalizes, after its tasks have
-    // drained: masked, in a task of its own, under the finalizer budget. This is the timed part of
-    // cleanup in asupersync's protocol (request, drain, finalize); a cancelled task's own drain
-    // resolves its obligation at once, and its region's close waits for both.
+    // Run the opening instant: the program opens its regions, spawns its tasks (each starts its work
+    // and waits on a timer), and waits for `ready`. Then give each region an async finalizer with
+    // `RuntimeState::register_async_finalizer`, the call `Scope::defer_async` makes, and let the
+    // program go on, so even a cancel at 0 ms finds them in place. The runtime runs a finalizer when
+    // its region finalizes, after its tasks have drained: masked, in a task of its own, under the
+    // finalizer budget. This is the timed part of cleanup in asupersync's protocol (request, drain,
+    // finalize); a cancelled task's own drain resolves its obligation at once, and its region's close
+    // waits for both.
     lab.run_until_idle();
-    let opened = lock(&requests).clone();
-    for (region_name, region) in opened {
-        let Some(&(_, what, finalize_ms)) = FINALIZERS.iter().find(|(name, ..)| *name == region_name) else { continue };
-        let ledger = Arc::clone(&ledger);
-        lab.state.register_async_finalizer(region, async move {
-            let Some(cx) = Cx::current() else { return };
-            let start = rel(cx.now());
-            ledger.note(&cx, "finalizer", Some("start".into()));
-            let _ = sleep_cx(&cx, ms(finalize_ms)).await;
-            ledger.note(&cx, "finalizer", Some("end".into()));
-            lock(&ledger.finalizers).push(json!({
-                "id": tid(cx.task_id()), "region": rid(cx.region_id()), "name": what,
-                "start": start, "end": rel(cx.now()),
-            }));
-        });
+    let attached = attach_finalizers(&mut lab, &ledger, &lock(&requests));
+    match &attached {
+        Ok(()) => {
+            let _ = ready.send_blocking(());
+        }
+        // Dropping `ready` ends the program; the run still drains, so nothing is left open.
+        Err(_) => drop(ready),
     }
     let run = finish(lab, handle, Mode::Plain)?;
-    if let Some(Err(e)) = &run.output {
-        return Err(Fail(format!("hero: {e}")));
-    }
+    attached?;
+    output("hero", run.output)?;
 
     let t = tables(&run.events);
     let name = |id: &str| ledger.name_of(id);
@@ -651,8 +774,7 @@ fn hero(request: &Value) -> Out {
         "obligations": obligations_json(&t),
         "notes": ledger.notes(),
         // Lifecycle events in trace order: within one instant, `seq` is the order things happened.
-        "order": run.events.iter().filter(|e| lifecycle_kind(&e.kind.to_string()))
-            .map(|e| event_json(e, ORIGIN_NS)).collect::<Vec<_>>(),
+        "order": lifecycle_events(&run.events),
         "events_count": run.events.len(),
         "report": report_json(&run.report, ORIGIN_NS),
     }))
@@ -661,7 +783,35 @@ fn hero(request: &Value) -> Out {
 /// The regions the program opened, for the harness to give finalizers.
 type Requests = Arc<StdMutex<Vec<(&'static str, RegionId)>>>;
 
-async fn hero_body(cx: Cx, ledger: Arc<Ledger>, requests: Requests, target: Target, cancel_ms: u64) -> Result<(), String> {
+fn attach_finalizers(lab: &mut LabRuntime, ledger: &Arc<Ledger>, opened: &[(&'static str, RegionId)]) -> Result<(), Fail> {
+    if opened.len() != FINALIZERS.len() {
+        return Err(Fail("hero: the program did not open its regions".into()));
+    }
+    for &(region_name, region) in opened {
+        let &(_, what, finalize_ms) = FINALIZERS
+            .iter()
+            .find(|(name, ..)| *name == region_name)
+            .ok_or_else(|| Fail(format!("hero: no finalizer for {region_name}")))?;
+        let ledger = Arc::clone(ledger);
+        let registered = lab.state.register_async_finalizer(region, async move {
+            let Some(cx) = Cx::current() else { return };
+            let start = rel(cx.now());
+            ledger.note(&cx, "finalizer", Some("start".into()));
+            let _ = sleep_cx(&cx, ms(finalize_ms)).await;
+            ledger.note(&cx, "finalizer", Some("end".into()));
+            lock(&ledger.finalizers).push(json!({
+                "id": tid(cx.task_id()), "region": rid(cx.region_id()), "name": what,
+                "start": start, "end": rel(cx.now()),
+            }));
+        });
+        if !registered {
+            return Err(Fail(format!("hero: {region_name} refused its finalizer")));
+        }
+    }
+    Ok(())
+}
+
+async fn hero_body(cx: Cx, ledger: Arc<Ledger>, requests: Requests, mut ready: oneshot::Receiver<()>, target: Target, cancel_ms: u64) -> Result<(), String> {
     let err = |e: &dyn Display| e.to_string();
     ledger.name(rid(cx.region_id()), "root");
     ledger.name(tid(cx.task_id()), "main");
@@ -698,8 +848,10 @@ async fn hero_body(cx: Cx, ledger: Arc<Ledger>, requests: Requests, target: Targ
         ("request-2", req2.region_id()),
         ("server", server.region_id()),
     ]);
+    // The harness gives each region its finalizer while this waits (see `hero`).
+    ready.recv(&cx).await.map_err(|e| format!("hero: not started: {e}"))?;
 
-    // Each region closes once its own work is done; the visitor's cancel can cut in at any time.
+    // Each region closes once its own work is done; the visitor's cancel can cut in until then.
     let slots = [StdMutex::new(Some(req1)), StdMutex::new(Some(req2)), StdMutex::new(Some(server))];
     let [req1_slot, req2_slot, server_slot] = &slots;
     let canceller = async {
@@ -720,21 +872,28 @@ async fn hero_body(cx: Cx, ledger: Arc<Ledger>, requests: Requests, target: Targ
         }
     };
     let request_1 = async {
-        join_task(&cx, &mut r1_handler).await;
-        join_task(&cx, &mut r1_db).await;
+        join_task(&cx, &ledger, &mut r1_handler, "handler").await;
+        join_task(&cx, &ledger, &mut r1_db, "db").await;
         close_slot(&cx, &ledger, req1_slot, "request-1").await;
     };
     let request_2 = async {
-        join_task(&cx, &mut r2_handler).await;
-        join_task(&cx, &mut r2_upload).await;
+        join_task(&cx, &ledger, &mut r2_handler, "handler").await;
+        join_task(&cx, &ledger, &mut r2_upload, "upload").await;
         close_slot(&cx, &ledger, req2_slot, "request-2").await;
     };
     let server_work = async {
-        join_task(&cx, &mut listener).await;
-        join_task(&cx, &mut metrics).await;
+        join_task(&cx, &ledger, &mut listener, "listener").await;
+        join_task(&cx, &ledger, &mut metrics, "metrics").await;
     };
-    join_all(vec![Box::pin(canceller), Box::pin(request_1), Box::pin(request_2), Box::pin(server_work)]).await;
-    close_slot(&cx, &ledger, server_slot, "server").await;
+    // The server closes after both requests have closed and its own tasks have finished.
+    let work = async {
+        join_all(vec![Box::pin(request_1), Box::pin(request_2), Box::pin(server_work)]).await;
+        close_slot(&cx, &ledger, server_slot, "server").await;
+    };
+    // A cancel that falls due after everything has closed is never sent, and holds nothing open.
+    if !alongside(work, canceller).await {
+        ledger.note(&cx, "cancel", Some(format!("not sent: everything closed before {cancel_ms} ms")));
+    }
     ledger.finish(&cx, "ok");
     Ok(())
 }
@@ -752,9 +911,18 @@ async fn close_slot(cx: &Cx, ledger: &Ledger, slot: &StdMutex<Option<ChildRegion
     }
 }
 
-/// Wait for a task to finish. (Each task records its own outcome; see `Ledger::finish`.)
-async fn join_task(cx: &Cx, handle: &mut TaskHandle<&'static str>) {
-    let _ = handle.join(cx).await;
+/// Wait for a task to finish, and record its name and the runtime's verdict as its outcome: the value
+/// it returned, or the `JoinError` that took its place (cancelled before it could return, say).
+async fn join_task(cx: &Cx, ledger: &Ledger, handle: &mut TaskHandle<&'static str>, name: &str) {
+    let outcome = match handle.join(cx).await {
+        Ok(value) => value,
+        Err(JoinError::Cancelled(_)) => "cancelled",
+        Err(JoinError::Panicked(_)) => "panicked",
+        Err(_) => "err",
+    };
+    let id = tid(handle.task_id());
+    ledger.name(id.clone(), name);
+    lock(&ledger.outcomes).insert(id, outcome.to_string());
 }
 
 /// Spawn `body` into `cx`'s region.
@@ -846,30 +1014,28 @@ async fn ticker(cx: Cx, ledger: Arc<Ledger>, name: &'static str, every_ms: u64, 
 /* ========== race: first replica wins; losers and their children are drained ========== */
 
 fn race(request: &Value) -> Out {
-    let seed = u64_or(request, "seed", 1);
-    let finish_ms: Vec<u64> = match request["finish_ms"].as_array() {
-        Some(values) => values.iter().map(|v| v.as_u64().unwrap_or(0).min(10_000)).collect(),
-        None => vec![80, 40, 120],
+    let seed = seed_of(request, 1)?;
+    let finish_ms: Vec<u64> = match request.get("finish_ms") {
+        None | Some(Value::Null) => vec![80, 40, 120],
+        Some(Value::Array(values)) if (1..=8).contains(&values.len()) => values
+            .iter()
+            .map(|v| v.as_u64().filter(|n| (1..=10_000).contains(n)))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Fail(format!("finish_ms entries must be whole numbers from 1 to 10000, not {}", request["finish_ms"])))?,
+        Some(other) => return Err(Fail(format!("finish_ms must be a list of 1 to 8 times, not {other}"))),
     };
-    if finish_ms.is_empty() || finish_ms.len() > 8 {
-        return Err(Fail("finish_ms needs 1 to 8 entries".into()));
-    }
     let ledger = Arc::new(Ledger::default());
     let l = Arc::clone(&ledger);
     let times = finish_ms.clone();
-    let config = LabConfig::new(seed).with_auto_advance().trace_capacity(1 << 16);
-    let run = run_lab(config, true, move |cx| race_body(cx, l, times))?;
-    let body = match run.output {
-        Some(Ok(v)) => v,
-        Some(Err(e)) => return Err(Fail(format!("race: {e}"))),
-        None => return Err(Fail("race: the root task did not finish".into())),
-    };
+    let run = run_lab(timed(seed), true, move |cx| race_body(cx, l, times))?;
+    let body = output("race", run.output)?;
     let t = tables(&run.events);
     let task_row = |id: &str| t.tasks.iter().find(|(k, _)| k == id).map(|(_, r)| r);
     let region_row = |id: &str| t.regions.iter().find(|(k, _)| k == id).map(|(_, r)| r);
     let notes = ledger.notes();
-    // The race closes losing subtrees without a per-task cancel_request trace event, so when the
-    // trace has none, the branch's own observation (its cancel_seen note: time and CancelKind) is used.
+    // A branch's cancel comes from its trace's cancel_request event when the trace has one; the race
+    // publishes it through each branch's region close, so otherwise the branch's own observation (its
+    // cancel_seen note: when, and the CancelKind it saw) is used.
     let seen = |task: &str| notes.iter().find(|n| n["task"] == task && n["code"] == "cancel_seen");
     let branches: Vec<Value> = body["branches"].as_array().cloned().unwrap_or_default().iter().map(|b| {
         let task = b["task"].as_str().unwrap_or("");
@@ -1055,11 +1221,12 @@ struct ExploreRun {
 }
 
 impl ExploreRun {
-    fn final_value(&self, fixed: bool) -> u32 {
+    /// The counter after the run, or `None` if the run ended with the lock still held.
+    fn final_value(&self, fixed: bool) -> Option<u32> {
         if fixed {
-            self.locked.try_lock().map_or(u32::MAX, |v| *v)
+            self.locked.try_lock().ok().map(|v| *v)
         } else {
-            self.atomic.load(Ordering::SeqCst)
+            Some(self.atomic.load(Ordering::SeqCst))
         }
     }
     fn actions(&self) -> Vec<Value> {
@@ -1071,14 +1238,17 @@ impl ExploreRun {
 }
 
 fn explore(request: &Value) -> Out {
-    let workers = u64_or(request, "workers", 3).clamp(2, 4) as u32;
-    let fixed = request["fixed"].as_bool().unwrap_or(false);
-    let seed = u64_or(request, "seed", 1);
-    let max_runs = u64_or(request, "max_runs", 3_000).clamp(1, 20_000) as usize;
-    let limit = u64_or(request, "limit", 12).min(200) as usize;
+    let workers = uint(request, "workers", 3, 2..=4)? as u32;
+    let fixed = flag(request, "fixed", false)?;
+    let seed = seed_of(request, 1)?;
+    let max_runs = uint(request, "max_runs", 3_000, 1..=20_000)? as usize;
+    let limit = uint(request, "limit", 12, 0..=200)? as usize;
+    let sweep_seeds = uint(request, "sweep", 32, 1..=1_000)? as usize;
     let passing_shown = 3.min(limit.max(1));
 
-    // A fresh workload per run; each run's shared state is kept to judge it afterwards.
+    // A fresh workload per run; each run's shared state is kept to judge it afterwards. Every
+    // explorer below calls the factory exactly once per run, in run order, so run i's state is
+    // `runs[i]` (counting on from where each explorer started).
     let runs: RefCell<Vec<ExploreRun>> = RefCell::new(Vec::new());
     let factory = |lab: &mut LabRuntime| {
         let region = lab.state.create_root_region(Budget::INFINITE);
@@ -1105,8 +1275,11 @@ fn explore(request: &Value) -> Out {
     let t = Instant::now();
     let report = explorer.explore(&factory).map_err(|e| Fail(format!("explore: {e:?}")))?;
     let explore_ms = t.elapsed().as_secs_f64() * 1e3;
-    let finals: Vec<u32> = runs.borrow().iter().map(|r| r.final_value(fixed)).collect();
-    let ok = |i: usize| finals.get(i).copied() == Some(workers);
+    if runs.borrow().len() != report.runs.len() {
+        return Err(Fail(format!("explore: {} workloads for {} runs", runs.borrow().len(), report.runs.len())));
+    }
+    let finals: Vec<Option<u32>> = runs.borrow().iter().map(|r| r.final_value(fixed)).collect();
+    let ok = |i: usize| finals[i] == Some(workers);
     let outcomes: String = (0..report.runs.len()).map(|i| if ok(i) { 'P' } else { 'F' }).collect();
     let failing = outcomes.matches('F').count();
 
@@ -1118,37 +1291,49 @@ fn explore(request: &Value) -> Out {
         let run = &report.runs[i];
         json!({
             "index": i,
-            "final": finals.get(i),
+            "final": finals[i],
             "ok": ok(i),
             "dispatches": run.execution.decisions().iter()
-                .map(|d| format!("T{}", d.selected().task().unpack().0)).collect::<Vec<_>>(),
+                .map(|d| dispatch_tid(d.selected().task().unpack())).collect::<Vec<_>>(),
             "enabled_sizes": run.execution.decisions().iter().map(|d| d.enabled().len()).collect::<Vec<_>>(),
-            "actions": runs.borrow().get(i).map(ExploreRun::actions),
+            "actions": runs.borrow()[i].actions(),
             "trace_fingerprint": format!("{:016x}", run.lab.trace_fingerprint),
             "termination": format!("{:?}", run.termination),
             "receipt": run.schedule.is_some(),
         })
     }).collect();
 
-    // Replay the first failing schedule from its exact prefix, on a fresh runtime.
-    let first_failing = (0..report.runs.len()).find(|&i| !ok(i));
+    // Replay the first failing schedule from its receipt: the run's `ForcedSchedule`, encoded to its
+    // canonical bytes, decoded again, and forced on a fresh runtime with no RNG fallback.
+    let first_failing = (0..report.runs.len()).find(|&i| !ok(i) && report.runs[i].schedule.is_some());
     let replay = match first_failing {
         Some(i) => {
+            let source = &report.runs[i];
+            let receipt = source.schedule.as_ref().ok_or_else(|| Fail("explore: no receipt".into()))?;
+            let bytes = receipt.to_canonical_bytes().map_err(|e| Fail(format!("encode: {e:?}")))?;
+            let decoded = ForcedSchedule::try_from_canonical_bytes(&bytes, DECODE_LIMITS)
+                .map_err(|e| Fail(format!("decode: {e:?}")))?;
             let before = runs.borrow().len();
             let t = Instant::now();
-            let rerun = explorer
-                .replay(&report.runs[i].execution, &factory)
-                .map_err(|e| Fail(format!("replay: {e:?}")))?;
+            // The explorer's own runtime: the same configuration, with task-level causality.
+            let mut lab = LabRuntime::new_with_task_causality(LabConfig::new(seed));
+            factory(&mut lab);
+            let forced = lab.run_forced_schedule(&decoded, FORCED_LIMITS);
+            let fingerprint = lab.report().trace_fingerprint;
             let replay_ms = t.elapsed().as_secs_f64() * 1e3;
-            let value = runs.borrow().get(before).map(|r| r.final_value(fixed));
-            let receipt = report.runs[i].schedule.as_ref().and_then(|s| s.to_canonical_bytes().ok()).map(|b| b.len());
+            let value = runs.borrow().get(before).and_then(|r| r.final_value(fixed));
+            let same_fingerprint = fingerprint == source.lab.trace_fingerprint;
             json!({
                 "index": i,
                 "final": value,
-                "reproduced": value == finals.get(i).copied(),
-                "same_fingerprint": rerun.lab.trace_fingerprint == report.runs[i].lab.trace_fingerprint,
+                // The same counter value, the same trace class, and every dispatch exactly as recorded
+                // (`run_forced_schedule` refuses any divergence).
+                "reproduced": forced.is_ok() && value == finals[i] && same_fingerprint,
+                "same_fingerprint": same_fingerprint,
+                "dispatches": forced.as_ref().ok().map(|r| r.dispatches),
+                "failure": forced.as_ref().err().map(|e| format!("{e:?}")),
                 "actions": runs.borrow().get(before).map(ExploreRun::actions),
-                "receipt_bytes": receipt,
+                "receipt_bytes": bytes.len(),
                 "replay_ms": replay_ms,
             })
         }
@@ -1156,7 +1341,6 @@ fn explore(request: &Value) -> Out {
     };
 
     // For contrast: plain seed sweeping (ScheduleExplorer) over the same workload.
-    let sweep_seeds = u64_or(request, "sweep", 32).clamp(1, 1_000) as usize;
     let sweep_start = runs.borrow().len();
     let t = Instant::now();
     let mut sweeper = ScheduleExplorer::new(ExplorerConfig::new(seed, sweep_seeds));
@@ -1165,8 +1349,11 @@ fn explore(request: &Value) -> Out {
         lab.run_until_quiescent();
     });
     let sweep_ms = t.elapsed().as_secs_f64() * 1e3;
+    if runs.borrow().len() - sweep_start != sweep.runs.len() {
+        return Err(Fail(format!("explore: {} workloads for {} seeds", runs.borrow().len() - sweep_start, sweep.runs.len())));
+    }
     let sweep_failing: Vec<u64> = sweep.runs.iter().enumerate()
-        .filter(|(k, _)| runs.borrow().get(sweep_start + k).map(|r| r.final_value(fixed)) != Some(workers))
+        .filter(|(k, _)| runs.borrow()[sweep_start + k].final_value(fixed) != Some(workers))
         .map(|(_, r)| r.seed)
         .collect();
 
@@ -1238,12 +1425,14 @@ fn seeds_run(seed: u64, mode: Mode<'_>) -> Result<SeedRun, Fail> {
 
 /// The dispatch sequence as task labels: which task the scheduler polled at each step.
 fn lanes(schedule: &ForcedSchedule) -> Vec<String> {
-    schedule.dispatches().iter().map(|d| format!("T{}", d.task().unpack().0)).collect()
+    schedule.dispatches().iter().map(|d| dispatch_tid(d.task().unpack())).collect()
 }
 
+const MAX_SEED_COUNT: u64 = 64;
+
 fn seeds(request: &Value) -> Out {
-    let first = u64_or(request, "first", 1);
-    let count = u64_or(request, "count", 8).clamp(1, 64);
+    let first = uint(request, "first", 1, 0..=MAX_EXACT - MAX_SEED_COUNT)?;
+    let count = uint(request, "count", 8, 1..=MAX_SEED_COUNT)?;
     let mut runs = Vec::new();
     let t = Instant::now();
     for seed in first..first + count {
@@ -1268,11 +1457,11 @@ fn seeds(request: &Value) -> Out {
     let b = seeds_run(first, Mode::Record)?;
     let recorded = a.schedule.as_ref().ok_or_else(|| Fail("no schedule recorded".into()))?;
     let bytes = recorded.to_canonical_bytes().map_err(|e| Fail(format!("encode: {e:?}")))?;
-    let decoded = ForcedSchedule::try_from_canonical_bytes(&bytes, ForcedScheduleDecodeLimits::new(1 << 20, 1 << 16, 1 << 20))
+    let decoded = ForcedSchedule::try_from_canonical_bytes(&bytes, DECODE_LIMITS)
         .map_err(|e| Fail(format!("decode: {e:?}")))?;
     let forced = seeds_run(first, Mode::Replay(&decoded))?;
     let forced_receipt = forced.replayed;
-    let distinct = |key: &str| runs.iter().map(|r| r[key].to_string()).collect::<std::collections::BTreeSet<_>>().len();
+    let distinct = |key: &str| runs.iter().map(|r| r[key].to_string()).collect::<BTreeSet<_>>().len();
     Ok(json!({
         "op": "seeds",
         "program": "three producers each push A/B/C 0..3 into a shared log, yielding between pushes",
@@ -1350,13 +1539,12 @@ async fn worker_leaky(cx: Cx, ledger: Arc<Ledger>) -> Result<(), ObligationAdmis
 }
 
 fn leak(request: &Value) -> Out {
-    let seed = u64_or(request, "seed", 5);
-    let correct = request["variant"].as_str() == Some("correct");
+    let seed = seed_of(request, 5)?;
+    let correct = choice(request, "variant", &["leaky", "correct"])? == "correct";
     let ledger = Arc::new(Ledger::default());
     let l = Arc::clone(&ledger);
     // The lab panics on a leak by default (right for tests; a panic aborts this module), so report instead.
-    let config = LabConfig::new(seed)
-        .with_auto_advance()
+    let config = timed(seed)
         .panic_on_leak(false)
         .panic_on_futurelock(false)
         .with_cancellation_oracle_warnings();
@@ -1381,9 +1569,7 @@ fn leak(request: &Value) -> Out {
         l.note(&cx, "closed", Some(id));
         Ok::<(), String>(())
     })?;
-    if let Some(Err(e)) = &run.output {
-        return Err(Fail(format!("leak: {e}")));
-    }
+    output("leak", run.output)?;
     let t = tables(&run.events);
     Ok(json!({
         "op": "leak",
@@ -1392,23 +1578,24 @@ fn leak(request: &Value) -> Out {
         "obligations": obligations_json(&t),
         "invariant_violations": run.report.invariant_violations,
         "report": report_json(&run.report, ORIGIN_NS),
-        "events": run.events.iter().filter(|e| lifecycle_kind(&e.kind.to_string()))
-            .map(|e| event_json(e, ORIGIN_NS)).collect::<Vec<_>>(),
+        "events": lifecycle_events(&run.events),
     }))
 }
 
 /* ========== budget: nested deadlines and poll quotas ========== */
 
+/// The largest poll quota a request may set: the spinning worker stops there whatever happens.
+const MAX_POLL_QUOTA: u32 = 10_000;
+
 fn budget(request: &Value) -> Out {
-    let seed = u64_or(request, "seed", 3);
-    let outer_ms = u64_or(request, "outer_ms", 100);
-    let inner_ms = u64_or(request, "inner_ms", 300);
-    let work_ms = u64_or(request, "work_ms", 500);
-    let poll_quota = u64_or(request, "poll_quota", 0).min(u64::from(u32::MAX)) as u32;
+    let seed = seed_of(request, 3)?;
+    let outer_ms = uint(request, "outer_ms", 100, 1..=10_000)?;
+    let inner_ms = uint(request, "inner_ms", 300, 1..=10_000)?;
+    let work_ms = uint(request, "work_ms", 500, 0..=10_000)?;
+    let poll_quota = uint(request, "poll_quota", 0, 0..=u64::from(MAX_POLL_QUOTA))? as u32;
     let ledger = Arc::new(Ledger::default());
     let l = Arc::clone(&ledger);
-    let config = LabConfig::new(seed).with_auto_advance();
-    let run = run_lab(config, true, move |cx| async move {
+    let run = run_lab(timed(seed), true, move |cx| async move {
         let start = cx.now();
         let outer_budget = Budget::new().with_deadline(start + ms(outer_ms));
         let outer = cx
@@ -1425,41 +1612,44 @@ fn budget(request: &Value) -> Out {
             .await
             .map_err(|e| e.to_string())?;
         let l2 = Arc::clone(&l);
+        // How many times the runtime polls the worker, counted around its body.
+        let polls = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&polls);
         let mut h = inner
             .cx()
-            .spawn(move |cx| async move {
+            .spawn(move |cx| counting_polls(counted, async move {
                 let b = cx.budget();
                 l2.note(&cx, "start", None);
-                let mut polls = 0u32;
-                let result = if poll_quota > 0 {
-                    // Spin cooperatively: each yield is one more poll against the quota.
+                let completed = if poll_quota > 0 {
+                    // Spin cooperatively: every yield costs one more poll against the quota.
                     loop {
                         if cx.checkpoint().is_err() {
-                            break Err("cancelled at a checkpoint".to_string());
+                            break false;
                         }
-                        polls += 1;
-                        if polls > 10_000 {
-                            break Ok(());
+                        if polls.load(Ordering::SeqCst) > MAX_POLL_QUOTA {
+                            break true;
                         }
                         yield_now().await;
                     }
                 } else {
-                    sleep_cx(&cx, ms(work_ms)).await.map_err(|e| e.to_string())
+                    sleep_cx(&cx, ms(work_ms)).await.is_ok()
                 };
                 let kind = cx.cancel_reason().map(|r| debug_kind(&r));
-                if result.is_err() {
+                if !completed {
                     l2.note(&cx, "cancel_seen", kind.clone());
                 }
-                l2.note(&cx, "done", Some(if result.is_ok() { "ok" } else { "cancelled" }.into()));
+                l2.note(&cx, "done", Some(if completed { "ok" } else { "cancelled" }.into()));
                 json!({
                     "effective_deadline_ns": b.deadline.map(rel),
-                    "effective_poll_quota": b.poll_quota,
-                    "polls": polls,
+                    // The quota as the worker's first poll saw it (that poll already counted); none
+                    // without one, though the runtime still counts down from u32::MAX.
+                    "effective_poll_quota": (poll_quota > 0).then_some(b.poll_quota),
+                    "polls": polls.load(Ordering::SeqCst),
                     "ended_ns": rel(cx.now()),
-                    "completed": result.is_ok(),
+                    "completed": completed,
                     "cancel_kind": kind,
                 })
-            })
+            }))
             .map_err(|e| e.to_string())?;
         let worker = h.join(&cx).await.map_err(|e| format!("join: {e}"))?;
         let _ = inner.close().await;
@@ -1471,16 +1661,12 @@ fn budget(request: &Value) -> Out {
             "inner_deadline_ns": rel(start + ms(inner_ms)),
             "meet": {
                 "deadline_ns": meet.deadline.map(rel),
-                "poll_quota": meet.poll_quota,
+                "poll_quota": (meet.poll_quota != u32::MAX).then_some(meet.poll_quota),
             },
             "worker": worker,
         }))
     })?;
-    let body = match run.output {
-        Some(Ok(v)) => v,
-        Some(Err(e)) => return Err(Fail(format!("budget: {e}"))),
-        None => return Err(Fail("budget: the root task did not finish".into())),
-    };
+    let body = output("budget", run.output)?;
     Ok(json!({
         "op": "budget",
         "outer_ms": outer_ms,
@@ -1490,8 +1676,7 @@ fn budget(request: &Value) -> Out {
         "body": body,
         "notes": ledger.notes(),
         "report": report_json(&run.report, ORIGIN_NS),
-        "events": run.events.iter().filter(|e| lifecycle_kind(&e.kind.to_string()))
-            .map(|e| event_json(e, ORIGIN_NS)).collect::<Vec<_>>(),
+        "events": lifecycle_events(&run.events),
     }))
 }
 
@@ -1504,16 +1689,15 @@ fn unused_legacy_start(_: &Scope<'static, FailFast>, _: &mut RuntimeState, _: &C
 }
 
 fn supervise(request: &Value) -> Out {
-    let seed = u64_or(request, "seed", 11);
-    let failures = u64_or(request, "failures", 2);
-    let max_restarts = u64_or(request, "max_restarts", 3).min(100) as u32;
-    let backoff_ms = u64_or(request, "backoff_ms", 50);
-    let one_for_all = request["policy"].as_str() == Some("one_for_all");
-    let policy = if one_for_all { RestartPolicy::OneForAll } else { RestartPolicy::OneForOne };
+    let seed = seed_of(request, 11)?;
+    let failures = uint(request, "failures", 2, 0..=100)?;
+    let max_restarts = uint(request, "max_restarts", 3, 0..=100)? as u32;
+    let backoff_ms = uint(request, "backoff_ms", 50, 0..=10_000)?;
+    let policy_name = choice(request, "policy", &["one_for_one", "one_for_all"])?;
+    let policy = if policy_name == "one_for_all" { RestartPolicy::OneForAll } else { RestartPolicy::OneForOne };
     let ledger = Arc::new(Ledger::default());
     let l = Arc::clone(&ledger);
-    let config = LabConfig::new(seed).with_auto_advance();
-    let run = run_lab(config, true, move |cx| async move {
+    let run = run_lab(timed(seed), true, move |cx| async move {
         let lf = Arc::clone(&l);
         let flaky = ManagedChildBinding::new("flaky", ManagedRestartMode::Transient, move |cx: Cx, generation: ManagedGeneration| {
             let l = Arc::clone(&lf);
@@ -1579,43 +1763,51 @@ fn supervise(request: &Value) -> Out {
             })).collect::<Vec<_>>(),
         }))
     })?;
-    let mut body = match run.output {
-        Some(Ok(v)) => v,
-        Some(Err(e)) => return Err(Fail(format!("supervise: {e}"))),
-        None => return Err(Fail("supervise: the root task did not finish".into())),
-    };
-    // Every generation of every child, in start order (ties: child name, then generation).
+    let mut body = output("supervise", run.output)?;
+    // Every generation of every child, in start order (ties: child name, then generation). Each one
+    // the supervisor started ran its body (the managed binding builds and polls it in one step), so
+    // each left a record; a gap would make the figure wrong, so it is an error.
     let mut generations = lock(&ledger.generations).clone();
+    if Some(generations.len() as u64) != body["started"].as_u64() {
+        return Err(Fail(format!("supervise: {} generations recorded, {} started", generations.len(), body["started"])));
+    }
     let key = |g: &Value| (g["start"].as_u64(), g["name"].as_str().map(str::to_owned), g["generation"].as_u64());
     generations.sort_by_key(key);
     body["generations"] = json!(generations);
     Ok(json!({
         "op": "supervise",
-        "policy": if one_for_all { "one_for_all" } else { "one_for_one" },
+        "policy": policy_name,
         "failures": failures,
         "max_restarts": max_restarts,
         "backoff_ms": backoff_ms,
         "body": body,
         "notes": ledger.labelled_notes(),
         "report": report_json(&run.report, ORIGIN_NS),
-        "events": run.events.iter().filter(|e| lifecycle_kind(&e.kind.to_string()))
-            .map(|e| event_json(e, ORIGIN_NS)).collect::<Vec<_>>(),
+        "events": lifecycle_events(&run.events),
     }))
 }
 
 /* ========== raptorq ========== */
 
+/// The most source symbols a request may ask for. Decoding cost grows faster than linearly (1024
+/// takes about 1.5 s in a desktop browser; 4096 over a minute), and asupersync's decoder accepts at
+/// most 56 403.
+const MAX_SOURCE_SYMBOLS: usize = 1024;
+
 fn raptorq(request: &Value) -> Out {
-    let size = u64_or(request, "bytes", 16 * 1024).clamp(1, 1 << 20) as usize;
-    let symbol_size = u64_or(request, "symbol_size", 1024).clamp(16, 8192) as usize;
-    let repair = u64_or(request, "repair", 8).min(4096) as usize;
-    let drop_n = u64_or(request, "drop", 6) as usize;
-    let seed = u64_or(request, "seed", 42);
+    let size = uint(request, "bytes", 16 * 1024, 1..=1 << 20)? as usize;
+    let symbol_size = uint(request, "symbol_size", 1024, 16..=8192)? as usize;
+    let k = size.div_ceil(symbol_size);
+    if k > MAX_SOURCE_SYMBOLS {
+        return Err(Fail(format!("bytes / symbol_size makes {k} source symbols; the most is {MAX_SOURCE_SYMBOLS}")));
+    }
+    let repair = uint(request, "repair", 8, 0..=MAX_SOURCE_SYMBOLS as u64)? as usize;
+    let drop_n = uint(request, "drop", 6, 0..=(k + repair) as u64)? as usize;
+    let seed = seed_of(request, 42)?;
 
     // A payload and a drop pattern from a seeded generator (no ambient entropy).
     let mut rng = asupersync::util::DetRng::new(seed);
     let payload: Vec<u8> = (0..size).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-    let k = size.div_ceil(symbol_size);
     let source: Vec<Vec<u8>> = (0..k)
         .map(|i| {
             let mut s = payload[i * symbol_size..((i + 1) * symbol_size).min(size)].to_vec();
@@ -1656,7 +1848,7 @@ fn raptorq(request: &Value) -> Out {
             received.push(ReceivedSymbol::repair(*esi, columns, coefficients, data.clone()));
         }
     }
-    let rank = decoder.rank_status(&received).ok();
+    let rank = decoder.rank_status(&received).map_err(|e| Fail(format!("rank: {e:?}")))?;
     let decoded = decoder.decode(&received);
     let decode_ms = t.elapsed().as_secs_f64() * 1e3;
     let (ok, detail, stats) = match decoded {
@@ -1669,7 +1861,9 @@ fn raptorq(request: &Value) -> Out {
                 "gauss_ops": result.stats.gauss_ops,
                 "dense_core": [result.stats.dense_core_rows, result.stats.dense_core_cols],
             });
-            (bytes == payload, "decoded".to_string(), stats)
+            // Recovered means byte for byte: the decoder's word alone is not taken for it.
+            let same = bytes == payload;
+            (same, if same { "decoded" } else { "decoded, but the bytes differ" }.to_string(), stats)
         }
         Err(e) => (false, format!("{e:?}"), Value::Null),
     };
@@ -1690,7 +1884,7 @@ fn raptorq(request: &Value) -> Out {
         "received": sent.len(),
         "received_source": sent.iter().filter(|s| s.1).count(),
         "received_repair": sent.iter().filter(|s| !s.1).count(),
-        "rank": rank.map(|r| json!({ "rank": r.rank, "columns": r.columns, "deficit": r.deficit })),
+        "rank": { "rank": rank.rank, "columns": rank.columns, "deficit": rank.deficit },
         "recovered": ok,
         "detail": detail,
         "stats": stats,

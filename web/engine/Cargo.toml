@@ -15,10 +15,11 @@ name = "asup-web"
 path = "src/main.rs"
 
 [dependencies]
-# build.sh exports a release tag of asupersync into target/asupersync-<tag>/, applies wasi.patch, and
-# points target/asupersync at it. Every wasm32 build must select exactly one browser profile; all of
-# them include `full-runtime`, which gates the lab. `deterministic-mode` (in this profile) stamps oracle
-# violation records with virtual instead of wall-clock time, so responses replay byte for byte.
+# build.sh exports a release tag of asupersync, with wasi.patch applied, into
+# target/asupersync-<tag>-<commit>-<patch>/ and points target/asupersync at it. A wasm32 build must
+# select exactly one browser profile (asupersync's src/lib.rs refuses to compile otherwise). This one
+# brings `deterministic-mode`, which stamps the oracles' violation records with a fixed time instead of
+# the wall clock, so a response replays byte for byte.
 asupersync = { path = "target/asupersync", default-features = false, features = ["wasm-browser-deterministic"] }
 serde_json = "1.0"
 
