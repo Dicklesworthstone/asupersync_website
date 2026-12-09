@@ -18,6 +18,8 @@
 //! {"op":"hedge"}      the same requests unhedged and hedged: tail latency, losers drained
 //! {"op":"breaker"}    a circuit breaker in front of a service through an outage
 //! {"op":"actors"}     a supervised GenServer and its callers: a crash, a DOWN, a restart
+//! {"op":"words"}      a text sent word by word against a ticking timer: dropped sends, then reserved
+//! {"op":"sweep"}      seed after seed of a small server under chaos, every oracle on every run
 //! ```
 //!
 //! Every mechanism is asupersync's own; this file arranges workloads and serializes what the runtime
@@ -50,13 +52,14 @@ use std::time::{Duration, Instant};
 
 use asupersync::channel::{mpsc, oneshot, watch};
 use asupersync::combinator::{
-    CircuitBreaker, CircuitBreakerMetrics, CircuitBreakerPolicy, State as BreakerState, commit_section,
+    CircuitBreaker, CircuitBreakerMetrics, CircuitBreakerPolicy, Either, Select, State as BreakerState, commit_section,
 };
 use asupersync::cx::{
     ChildRegion, ChildRegionSpec, Cx, RaceFactory, Scope, ScopedHedgeBranch, ScopedHedgeStop, ScopedHedgeTask,
     ScopedRaceAllStop, ScopedTimeoutStop, ScopedTimeoutTask,
 };
 use asupersync::gen_server::{self, CallError, GenServer, GenServerRef, SystemMsg};
+use asupersync::lab::chaos::ChaosConfig;
 use asupersync::lab::runtime::{
     ForcedSchedule, ForcedScheduleDecodeLimits, ForcedScheduleLimits, ForcedScheduleReport,
 };
@@ -131,6 +134,8 @@ fn run(request: &Value) -> Out {
         "hedge" => hedge(request),
         "breaker" => breaker(request),
         "actors" => actors(request),
+        "words" => words(request),
+        "sweep" => sweep(request),
         other => Err(Fail(format!("unknown op {other:?}"))),
     }
 }
@@ -3658,4 +3663,343 @@ fn raptorq(request: &Value) -> Out {
         response["decoded"] = json!(base64_encode(&bytes));
     }
     Ok(response)
+}
+
+/* ========== words: a message raced against a timer, dropped or reserved ========== */
+
+/// The most words a request may send, and the longest word: they bound the run's time and memory.
+const MAX_WORDS: usize = 240;
+const MAX_WORD_CHARS: usize = 40;
+/// The channel holds this many words: the writer waits for room almost every time.
+const WORDS_CAPACITY: usize = 1;
+
+fn words_of(request: &Value) -> Result<Vec<String>, Fail> {
+    let Some(list) = request.get("words").and_then(Value::as_array) else {
+        return Err(Fail("words must be a list of words".into()));
+    };
+    if list.is_empty() || list.len() > MAX_WORDS {
+        return Err(Fail(format!("words must hold from 1 to {MAX_WORDS} words, not {}", list.len())));
+    }
+    list.iter()
+        .map(|w| match w.as_str() {
+            Some(s) if !s.is_empty() && s.chars().count() <= MAX_WORD_CHARS => Ok(s.to_string()),
+            _ => Err(Fail(format!("each word must be text of 1 to {MAX_WORD_CHARS} characters, not {w}"))),
+        })
+        .collect()
+}
+
+/// What one run did with each word: when it arrived, or when the writer lost it.
+#[derive(Default)]
+struct WordsLog {
+    arrived: StdMutex<Vec<(u32, u64)>>,
+    lost: StdMutex<Vec<(u32, u64)>>,
+    ticks: AtomicU32,
+    mismatched: AtomicU32,
+}
+
+/// The select! way: each round races a one-step `send`, which owns the word, against the tick.
+/// When the tick wins, `Select` drops the losing future, and the word inside it goes with it.
+async fn write_dropped(cx: &Cx, tx: &mpsc::Sender<(u32, String)>, words: Vec<String>, tick: Duration, log: &WordsLog) {
+    // site:begin words-dropped
+    for (i, word) in words.into_iter().enumerate() {
+        // site:skip
+        let i = i as u32;
+        // site:resume
+        let send = Box::pin(tx.send(cx, (i, word)));
+        let tick = Box::pin(sleep_cx(cx, tick));
+        match Select::new(send, tick).await {
+            Ok(Either::Left(_sent)) => {}
+            // The tick won. The send future was dropped, and the word it owned with it.
+            _ => {
+                // site:skip
+                log.ticks.fetch_add(1, Ordering::SeqCst);
+                lock(&log.lost).push((i, rel(cx.now())));
+                // site:resume
+            }
+        }
+    }
+    // site:end
+}
+
+/// The two-phase way: race `reserve` against the tick instead. When the tick wins, nothing was
+/// moved: the word is still in hand, and the next round tries it again. Once a slot is reserved,
+/// `send` commits it without waiting.
+async fn write_reserved(cx: &Cx, tx: &mpsc::Sender<(u32, String)>, words: Vec<String>, tick: Duration, log: &WordsLog) {
+    // site:begin words-reserved
+    for (i, word) in words.into_iter().enumerate() {
+        // site:skip
+        let i = i as u32;
+        // site:resume
+        loop {
+            let reserve = Box::pin(tx.reserve(cx));
+            let tick = Box::pin(sleep_cx(cx, tick));
+            match Select::new(reserve, tick).await {
+                Ok(Either::Left(Ok(permit))) => {
+                    let _ = permit.send((i, word));
+                    break;
+                }
+                // The tick won. The reserve was dropped; the word is still here. Try again.
+                _ => {
+                    // site:skip
+                    log.ticks.fetch_add(1, Ordering::SeqCst);
+                    // site:resume
+                }
+            }
+        }
+    }
+    // site:end
+}
+
+/// The reader takes one word at a time and works on each for a while, seeded: mostly 50 to 100% of
+/// `read`, but one word in five it stalls for 2 to 4 times `read` (a slow disk, a busy peer).
+async fn read_words(cx: Cx, mut rx: mpsc::Receiver<(u32, String)>, words: Arc<Vec<String>>, read: Duration, seed: u64, log: Arc<WordsLog>) {
+    let mut rng = DetRng::new(seed);
+    let base = read.as_micros() as u64;
+    while let Ok((i, word)) = rx.recv(&cx).await {
+        if words.get(i as usize) != Some(&word) {
+            log.mismatched.fetch_add(1, Ordering::SeqCst);
+        }
+        lock(&log.arrived).push((i, rel(cx.now())));
+        let stall = uniform(&mut rng, 0, 4) == 0;
+        let pace = Duration::from_micros(if stall { uniform(&mut rng, base * 2, base * 4) } else { uniform(&mut rng, base / 2, base) });
+        if sleep_cx(&cx, pace).await.is_err() {
+            break;
+        }
+    }
+}
+
+fn words_run(words: &[String], reserved: bool, tick_ms: u64, read_ms: u64, seed: u64) -> Result<Value, Fail> {
+    let log = Arc::new(WordsLog::default());
+    let all = Arc::new(words.to_vec());
+    let (l, w) = (Arc::clone(&log), Arc::clone(&all));
+    let config = timed(seed).panic_on_leak(false).panic_on_futurelock(false);
+    let run = run_lab(config, true, move |cx| async move {
+        let (tx, rx) = mpsc::channel::<(u32, String)>(WORDS_CAPACITY);
+        let region = cx.open_child_region(ChildRegionSpec::inherit()).await.map_err(|e| e.to_string())?;
+        let (rl, rw) = (Arc::clone(&l), Arc::clone(&w));
+        let mut reader = region
+            .cx()
+            .spawn(move |cx| read_words(cx, rx, rw, ms(read_ms), seed, rl))
+            .map_err(|e| e.to_string())?;
+        let words = w.as_ref().clone();
+        if reserved {
+            write_reserved(&cx, &tx, words, ms(tick_ms), &l).await;
+        } else {
+            write_dropped(&cx, &tx, words, ms(tick_ms), &l).await;
+        }
+        // The writer is done: the reader drains what is left, sees the channel close, and returns.
+        drop(tx);
+        reader.join(&cx).await.map_err(|e| e.to_string())?;
+        region.close().await.map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    })?;
+    output("words", run.output)?;
+    let arrived = lock(&log.arrived).clone();
+    let lost = lock(&log.lost).clone();
+    if log.mismatched.load(Ordering::SeqCst) != 0 {
+        return Err(Fail("words: a word arrived under another word's number".into()));
+    }
+    Ok(json!({
+        "arrived": arrived.iter().map(|&(i, t)| json!([i, t])).collect::<Vec<_>>(),
+        "lost": lost.iter().map(|&(i, t)| json!([i, t])).collect::<Vec<_>>(),
+        "ticks": log.ticks.load(Ordering::SeqCst),
+        "in_order": arrived.windows(2).all(|p| p[0].0 < p[1].0),
+        "end_ns": run.report.now_nanos.saturating_sub(ORIGIN_NS),
+        "oracles_passed": run.report.oracle_report.all_passed(),
+        "oracles": run.report.oracle_report.entries.len(),
+    }))
+}
+
+fn words(request: &Value) -> Out {
+    let seed = seed_of(request, 11)?;
+    let list = words_of(request)?;
+    let tick_ms = uint(request, "tick_ms", 6, 1..=50)?;
+    let read_ms = uint(request, "read_ms", 4, 1..=50)?;
+    Ok(json!({
+        "op": "words",
+        "seed": seed,
+        "count": list.len(),
+        "tick_ms": tick_ms,
+        "read_ms": read_ms,
+        "capacity": WORDS_CAPACITY,
+        "dropped": words_run(&list, false, tick_ms, read_ms, seed)?,
+        "reserved": words_run(&list, true, tick_ms, read_ms, seed)?,
+    }))
+}
+
+/* ========== sweep: many seeds under chaos, every oracle on every run ========== */
+
+/// Requests per run, the chance that the chaos task cancels any one of them, and the most seeds one
+/// request may sweep.
+const SWEEP_REQUESTS: usize = 6;
+const SWEEP_CANCEL_PCT: u64 = 20;
+const MAX_SWEEP_COUNT: u64 = 64;
+
+#[derive(Clone, Copy)]
+struct SweepPlan {
+    read_us: u64,
+    reply_us: u64,
+    cancel_at_us: Option<u64>,
+}
+
+/// Each seed draws its own requests: how long each reads and replies, and whether and when the
+/// chaos task cancels it.
+fn sweep_plan(seed: u64) -> Vec<SweepPlan> {
+    let mut rng = DetRng::new(seed ^ 0x5157_EE95);
+    (0..SWEEP_REQUESTS)
+        .map(|_| {
+            let read_us = uniform(&mut rng, 1_000, 6_000);
+            let reply_us = uniform(&mut rng, 200, 900);
+            let cancel = uniform(&mut rng, 0, 99) < SWEEP_CANCEL_PCT;
+            let at = uniform(&mut rng, 0, 8_000);
+            SweepPlan { read_us, reply_us, cancel_at_us: cancel.then_some(at) }
+        })
+        .collect()
+}
+
+fn us(n: u64) -> Duration {
+    Duration::from_micros(n)
+}
+
+/// A request handler: holds a lease while it reads, then a reply slot too while it writes back.
+async fn sweep_handler(cx: Cx, plan: SweepPlan, buggy: bool) -> &'static str {
+    let Ok(Some(lease)) = cx.try_register_obligation_checked(ObligationKind::Lease, cx.task_id()) else {
+        return "refused";
+    };
+    if sleep_cx(&cx, us(plan.read_us)).await.is_err() {
+        lease.abort(ObligationAbortReason::Cancel);
+        return "cancelled";
+    }
+    let Ok(Some(reply)) = cx.try_register_obligation_checked(ObligationKind::SendPermit, cx.task_id()) else {
+        lease.abort(ObligationAbortReason::Cancel);
+        return "refused";
+    };
+    // site:begin sweep-reply
+    if sleep_cx(&cx, us(plan.reply_us)).await.is_err() {
+        // Cancelled while writing the reply: give back both.
+        reply.abort(ObligationAbortReason::Cancel);
+        // site:skip
+        if buggy {
+            // The planted bug: this one line is missing, so the lease is dropped unresolved.
+            return "cancelled";
+        }
+        // site:resume
+        lease.abort(ObligationAbortReason::Cancel);
+        return "cancelled";
+    }
+    reply.commit();
+    lease.commit();
+    // site:end
+    "ok"
+}
+
+struct SweepSeed {
+    seed: u64,
+    passed: bool,
+    failed: Vec<String>,
+    violations: Vec<(String, String)>,
+    fingerprint: String,
+    cancels: u32,
+    leaked: usize,
+    steps: u64,
+    oracles: usize,
+}
+
+fn sweep_seed(seed: u64, buggy: bool) -> Result<SweepSeed, Fail> {
+    let plans = sweep_plan(seed);
+    let cancels = Arc::new(AtomicU32::new(0));
+    let sent = Arc::clone(&cancels);
+    // Real chaos from the lab as well: at a seeded 15% of polls it holds the task back by up to 0.8 ms
+    // of virtual time, so no two seeds interleave alike.
+    let chaos = ChaosConfig::new(seed.wrapping_add(0xC4A0_5EED) | 1)
+        .with_delay_probability(0.15)
+        .with_delay_range(Duration::ZERO..Duration::from_micros(800));
+    let config = timed(seed)
+        .panic_on_leak(false)
+        .panic_on_futurelock(false)
+        .with_cancellation_oracle_warnings()
+        .with_chaos(chaos);
+    let run = run_lab(config, true, move |cx| async move {
+        let mut requests = Vec::new();
+        for plan in plans {
+            let region = cx.open_child_region(ChildRegionSpec::inherit()).await.map_err(|e| e.to_string())?;
+            let handler = region.cx().spawn(move |cx| sweep_handler(cx, plan, buggy)).map_err(|e| e.to_string())?;
+            requests.push((region, handler, plan.cancel_at_us));
+        }
+        // Each request is joined and its region closed; the chaos task cancels some first.
+        let mut each: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
+        for (region, mut handler, cancel_at) in requests {
+            let (cx, sent) = (cx.clone(), Arc::clone(&sent));
+            each.push(Box::pin(async move {
+                let slot = StdMutex::new(Some(region));
+                let chaos = async {
+                    let Some(at) = cancel_at else { return };
+                    let _ = sleep_cx(&cx, us(at)).await;
+                    if let Some(region) = lock(&slot).as_ref()
+                        && region.cancel(user_cancel(&cx, "chaos")).is_ok()
+                    {
+                        sent.fetch_add(1, Ordering::SeqCst);
+                    }
+                };
+                let work = async {
+                    let _ = handler.join(&cx).await;
+                    let region = lock(&slot).take();
+                    if let Some(region) = region {
+                        let _ = region.close().await;
+                    }
+                };
+                alongside(work, chaos).await;
+            }));
+        }
+        join_all(each).await;
+        Ok::<(), String>(())
+    })?;
+    output("sweep", run.output)?;
+    let t = tables(&run.events);
+    let leaked = t.obligations.iter().filter(|(_, o)| o.state == "leaked").count();
+    let failed: Vec<_> = run.report.oracle_report.entries.iter().filter(|e| !e.passed).collect();
+    Ok(SweepSeed {
+        seed,
+        passed: failed.is_empty(),
+        failed: failed.iter().map(|e| e.invariant.to_string()).collect(),
+        violations: failed
+            .iter()
+            .map(|e| (e.invariant.to_string(), e.violation.as_deref().map(|v| rebase_times(v, ORIGIN_NS)).unwrap_or_default()))
+            .collect(),
+        fingerprint: format!("{:016x}", run.report.trace_fingerprint),
+        cancels: cancels.load(Ordering::SeqCst),
+        leaked,
+        steps: run.report.steps_total,
+        oracles: run.report.oracle_report.entries.len(),
+    })
+}
+
+fn sweep(request: &Value) -> Out {
+    let buggy = choice(request, "variant", &["correct", "buggy"])? == "buggy";
+    let from = uint(request, "from", 1, 1..=MAX_EXACT - MAX_SWEEP_COUNT)?;
+    let count = uint(request, "count", 32, 1..=MAX_SWEEP_COUNT)?;
+    let detail = flag(request, "detail", false)?;
+    let t = Instant::now();
+    let mut runs = Vec::new();
+    for seed in from..from + count {
+        let s = sweep_seed(seed, buggy)?;
+        let mut run = json!({
+            "seed": s.seed, "passed": s.passed, "failed": s.failed, "fingerprint": s.fingerprint,
+            "cancels": s.cancels, "leaked": s.leaked, "steps": s.steps, "oracles": s.oracles,
+        });
+        if detail {
+            run["violations"] = json!(s.violations.iter().map(|(n, v)| json!({ "name": n, "violation": v })).collect::<Vec<_>>());
+        }
+        runs.push(run);
+    }
+    Ok(json!({
+        "op": "sweep",
+        "variant": if buggy { "buggy" } else { "correct" },
+        "from": from,
+        "count": count,
+        "requests": SWEEP_REQUESTS,
+        "cancel_pct": SWEEP_CANCEL_PCT,
+        "runs": runs,
+        "sweep_ms": t.elapsed().as_secs_f64() * 1e3,
+    }))
 }

@@ -14,6 +14,7 @@ import {
   ACTORS,
   HEDGE,
   STORM,
+  TWO_CITIES,
   actorsRequest,
   breakerRequest,
   budgetRequest,
@@ -26,6 +27,9 @@ import {
   seedsRequest,
   stormRequest,
   superviseRequest,
+  sweepRequest,
+  wordsOf,
+  wordsRequest,
 } from "../src/scenes";
 import { runWasi } from "../src/wasi";
 
@@ -55,6 +59,8 @@ export const defaults: Record<string, { op: string; [k: string]: unknown }> = {
   "supervise-limit": superviseRequest(5),
   raptorq: raptorqRequest(),
   "raptorq-short": raptorqRequest(undefined, 4),
+  words: wordsRequest(wordsOf(TWO_CITIES)),
+  sweep: sweepRequest("buggy"),
   storm: stormRequest(),
   "storm-none": stormRequest(STORM.requests, "none"),
   "storm-256": stormRequest(256),
