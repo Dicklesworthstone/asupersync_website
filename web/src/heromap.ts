@@ -137,11 +137,13 @@ export function scene(run: StormRun, bubbles: Bubble[], t: number): { batches: B
   const c = cancelAt(run);
   const serverPhase = phase({ ...run.server }, t, run.tasks.every((k) => t >= k.completed));
 
-  // The server: a faint wide halo under a fine ring, in the colour of its state.
+  // The server: a wide halo under a fine ring, in the colour of its state; green once it has closed clean.
   const closedServer = serverPhase === "closed";
-  const sc = RING_COLOUR[serverPhase];
-  batch(undefined, rgba(sc, closedServer ? 0.05 : 0.13), 12).circles.push([RING.x, RING.y, RING.r]);
-  batch(undefined, rgba(sc, closedServer ? 0.3 : 1), 1.6).circles.push([RING.x, RING.y, RING.r]);
+  const sc = closedServer ? COLOUR.ok : RING_COLOUR[serverPhase];
+  batch(undefined, rgba(sc, closedServer ? 0.09 : 0.13), 14).circles.push([RING.x, RING.y, RING.r]);
+  batch(undefined, rgba(sc, 0.06), 34).circles.push([RING.x, RING.y, RING.r]);
+  batch(rgba(sc, 0.035), undefined).circles.push([RING.x, RING.y, RING.r]);
+  batch(undefined, rgba(sc, closedServer ? 0.75 : 1), 1.8).circles.push([RING.x, RING.y, RING.r]);
   // The cancel going out: a ring that sweeps out from the middle as the drain begins.
   if (c !== null && t >= c) {
     const p = Math.min(1, (t - c) / Math.max(1, (total - c) * 0.22));
@@ -162,10 +164,14 @@ export function scene(run: StormRun, bubbles: Bubble[], t: number): { batches: B
     const r = b.r * (1 - (1 - grow) ** 3);
     const okAll = q.tasks.every((k) => run.tasks[k]!.outcome === "ok");
     if (p === "closed") {
-      batch(okAll ? rgba(COLOUR.ok, 0.13) : rgba(COLOUR.white, 0.045), okAll ? rgba(COLOUR.ok, 0.32) : rgba(COLOUR.white, 0.14), 1).circles.push([b.x, b.y, r]);
+      // Closed: green. Filled when every task finished; a ring, with the cancelled tasks' amber dots inside,
+      // when the cancel reached it and it drained clean.
+      batch(rgba(COLOUR.ok, okAll ? 0.2 : 0.06), rgba(COLOUR.ok, okAll ? 0.62 : 0.42), okAll ? 1.2 : 1.1).circles.push([b.x, b.y, r]);
     } else {
       const col = RING_COLOUR[p];
-      batch(rgba(col, p === "open" ? 0.11 : 0.18), rgba(col), p === "open" ? 1.1 : 1.6).circles.push([b.x, b.y, r]);
+      // Draining and finalizing regions glow: a soft wide ring under the fine one.
+      if (p !== "open") batch(undefined, rgba(col, 0.16), 6).circles.push([b.x, b.y, r]);
+      batch(rgba(col, p === "open" ? 0.13 : 0.2), rgba(col), p === "open" ? 1.1 : 1.6).circles.push([b.x, b.y, r]);
     }
     // Its tasks, round the middle, with a violet ring while they hold an obligation.
     const n = q.tasks.length;
@@ -178,7 +184,7 @@ export function scene(run: StormRun, bubbles: Bubble[], t: number): { batches: B
       const y = b.y + Math.sin(a) * r * 0.46;
       const dot = Math.max(0.0016, r * 0.19);
       if (p === "closed") {
-        batch(ph === "ok" ? rgba(COLOUR.ok, 0.5) : rgba(COLOUR.white, 0.22), undefined).circles.push([x, y, dot * 0.8]);
+        batch(ph === "ok" ? rgba(COLOUR.ok, 0.8) : rgba(COLOUR.draining, 0.7), undefined).circles.push([x, y, dot * 0.8]);
         return;
       }
       const col = ph === "run" ? rgba(COLOUR.run) : ph === "cleanup" ? rgba(COLOUR.draining) : ph === "ok" ? rgba(COLOUR.ok) : rgba(COLOUR.white, 0.3);
@@ -206,7 +212,7 @@ export function scene(run: StormRun, bubbles: Bubble[], t: number): { batches: B
       batch(undefined, rgba(col, 0.9 * (1 - f)), 1.4).circles.push([x, y, dot * (1.9 + 2.2 * f)]);
     }
   }
-  const labels: Label[] = [{ x: RING.x, y: RING.y - RING.r - 0.026, text: `server · ${PHASE_WORD[serverPhase].toLowerCase()}`, fill: rgba(sc, closedServer ? 0.5 : 1) }];
+  const labels: Label[] = [{ x: RING.x, y: RING.y - RING.r - 0.026, text: `server · ${PHASE_WORD[serverPhase].toLowerCase()}${closedServer && run.totals.leaked === 0 ? " · nothing leaked" : ""}`, fill: rgba(sc, closedServer ? 0.9 : 1) }];
   return { batches: [...batches.values()], labels };
 }
 

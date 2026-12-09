@@ -51,27 +51,30 @@ h1{margin-top:22px;font-size:78px;line-height:.95;letter-spacing:-.055em}
 .short .pill2{margin-top:20px}.short h1{margin-top:16px;font-size:72px}.short .sub{margin-top:16px;font-size:21px}.short .nums{margin-top:20px}.short .nums b{font-size:29px}
 </style></head><body><div class="card${h < 630 ? " short" : ""}">${body}</div><script>(window.draw?window.draw():Promise.resolve()).then(()=>document.fonts.ready).then(()=>document.body.dataset.ready="")</script></body></html>`;
 
-const nums = `<div class="nums"><div><b>${atLeast(DOWNLOADS.total)}</b><span>crates.io downloads</span></div><div><b>${PROJECTS.length}</b><span>projects built on it</span></div><div><b>${facts.fmt(facts.tests)}</b><span>tests</span></div></div>`;
+const nums = `<div class="nums"><div><b>${atLeast(DOWNLOADS.total)}</b><span>crates.io downloads</span></div><div><b>${PROJECTS.length}</b><span>projects built on it</span></div><div><b>${facts.fmt(facts.tests)}</b><span>tests</span></div><div><b>${facts.leanTheorems}</b><span>Lean theorems</span></div></div>`;
 
-/** The home page: a server cancelled mid-flight, every region draining, finalizing and closing, nothing leaked. */
+/**
+ * The home page: a server cancelled mid-flight, every region draining, finalizing and closing, nothing leaked.
+ * The server's field is drawn larger than the card and runs off its right edge, lit from behind.
+ */
 function homeCard(h: number) {
   const t = posterTime(storm);
-  const size = h < 630 ? 600 : 630;
+  const size = 760;
   const top = (h - size) / 2;
   const passed = storm.report.oracles.filter((o) => o.passed).length;
   return frame(
     h,
-    `<style>.field{position:absolute;right:28px;top:${top}px;width:${size}px;height:${size}px;z-index:2}.field::before{content:"";position:absolute;inset:6%;border-radius:50%;background:radial-gradient(closest-side,rgb(91 155 255 / .16),rgb(91 155 255 / .05) 70%,transparent)}.field svg{position:absolute;inset:0;width:100%;height:100%;filter:drop-shadow(0 0 18px rgb(91 155 255 / .25))}.field svg text{font:500 13px var(--mono);letter-spacing:.1em;text-transform:uppercase}</style>
+    `<style>.field{position:absolute;right:-96px;top:${top}px;width:${size}px;height:${size}px;z-index:2}.field::before{content:"";position:absolute;inset:4%;border-radius:50%;background:radial-gradient(closest-side,rgb(255 181 71 / .14),rgb(91 155 255 / .10) 55%,rgb(169 139 255 / .05) 75%,transparent)}.field svg{position:absolute;inset:0;width:100%;height:100%;filter:drop-shadow(0 0 22px rgb(255 181 71 / .22)) drop-shadow(0 0 40px rgb(91 155 255 / .2))}.field svg text{display:none}.nums{gap:26px}.nums b{font-size:30px}.left{width:600px}h1{font-size:82px}</style>
 <div class="left"><span class="brand">${mark}Asupersync</span>
-<span class="pill2"><span class="dot"></span>Cancel-correct async · Rust</span>
+<span class="pill2"><span class="dot"></span>Cancel-correct async · Rust · v${facts.version}</span>
 <h1 class="d1">Async Rust that <em class="g">finishes what it starts</em>.</h1>
-<p class="sub">Cancel a busy server mid-flight: every task drains, every obligation resolves, nothing leaks.</p>
+<p class="sub">Every task owned. Every cancel drained. Every bug on replay.</p>
 ${nums}</div>
 <div class="field">${svg(storm, t)}</div>
-<span class="chipx" style="top:${top + 18}px;right:40px">Requests in flight <b class="cy">${inFlight(storm)}</b></span>
-<span class="chipx" style="top:${top + 18}px;left:566px">Cancelled at <b class="am">${shownTime(storm.server.cancel_requested ?? 0)}</b></span>
-<span class="chipx" style="bottom:${h - top - size + 52}px;left:648px">Obligations leaked <b class="ok">${storm.totals.leaked}</b></span>
-<span class="chipx" style="bottom:${h - top - size + 52}px;right:44px">Oracles <b class="ok">${passed}/${storm.report.oracles.length}</b></span>
+<span class="chipx" style="top:${h < 630 ? 34 : 40}px;right:52px">Requests in flight <b class="cy">${inFlight(storm)}</b></span>
+<span class="chipx" style="top:${h < 630 ? 34 : 40}px;left:640px">Cancelled at <b class="am">${shownTime(storm.server.cancel_requested ?? 0)}</b></span>
+<span class="chipx" style="bottom:${h < 630 ? 74 : 80}px;left:672px">Obligations leaked <b class="ok">${storm.totals.leaked}</b></span>
+<span class="chipx" style="bottom:${h < 630 ? 74 : 80}px;right:52px">Oracles <b class="ok">${passed}/${storm.report.oracles.length}</b></span>
 <span class="url">asupersync.com</span>`,
   );
 }
@@ -97,14 +100,21 @@ function atpCard(h: number) {
   const W = FOUNTAIN.width;
   const H = FOUNTAIN.height;
   const rows = FOUNTAIN.symbol / (W * 3);
+  // Every packet sent, source then repair, the lost ones struck out: the figure's own strip.
+  const sent = Number(k) + FOUNTAIN.repair;
+  const gone = new Set(lost);
+  const strip = Array.from({ length: sent }, (_, esi) => `<i class="${gone.has(esi) ? "x" : esi < Number(k) ? "s" : "r"}"></i>`).join("");
   return frame(
     h,
-    `<style>.pics{position:absolute;right:52px;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:18px;z-index:2}.pic{display:flex;flex-direction:column;gap:10px}.pic canvas{width:240px;height:180px;border-radius:16px;border:1px solid var(--line-2);image-rendering:pixelated;box-shadow:0 24px 60px -24px #000}.pic.out canvas{border-color:rgb(74 222 128 / .6);box-shadow:0 0 0 5px rgb(74 222 128 / .1),0 24px 60px -20px rgb(74 222 128 / .55)}.pic span{font:600 13px/1.3 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}.pic.out span{color:#4ade80}.via{display:flex;flex-direction:column;align-items:center;gap:6px;font:600 12px/1.2 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#4fd6ff;text-align:center}.via svg{width:30px;height:30px}.card h1{font-size:64px}</style>
+    `<style>.strip{position:absolute;right:52px;width:536px;bottom:${h < 630 ? 84 : 96}px;display:grid;grid-template-columns:repeat(20,1fr);gap:5px;z-index:2}.strip i{aspect-ratio:1.6;border-radius:3px;background:#5b9bff}.strip i.r{background:#a98bff}.strip i.x{background:rgb(251 113 133 / .2);outline:1.5px solid #fb7185;outline-offset:-1.5px}.legend{position:absolute;right:52px;width:536px;bottom:${h < 630 ? 56 : 66}px;display:flex;gap:18px;font:500 12px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);z-index:2}.legend span{display:flex;align-items:center;gap:7px}.legend i{width:12px;height:8px;border-radius:2px;background:#5b9bff}.legend .r{background:#a98bff}.legend .x{background:rgb(251 113 133 / .2);outline:1.5px solid #fb7185}.pics{top:${h < 630 ? 42 : 48}% !important}
+.pics{position:absolute;right:52px;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:18px;z-index:2}.pic{display:flex;flex-direction:column;gap:10px}.pic canvas{width:240px;height:180px;border-radius:16px;border:1px solid var(--line-2);image-rendering:pixelated;box-shadow:0 24px 60px -24px #000}.pic.out canvas{border-color:rgb(74 222 128 / .6);box-shadow:0 0 0 5px rgb(74 222 128 / .1),0 24px 60px -20px rgb(74 222 128 / .55)}.pic span{font:600 13px/1.3 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}.pic.out span{color:#4ade80}.via{display:flex;flex-direction:column;align-items:center;gap:6px;font:600 12px/1.2 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#4fd6ff;text-align:center}.via svg{width:30px;height:30px}.card h1{font-size:64px}</style>
 <div class="left" style="width:500px"><span class="brand">${mark}Asupersync</span>
 <span class="pill2"><span class="dot"></span>ATP · RaptorQ, in your browser</span>
 <h1 class="d1">Lose packets. <em class="g">Keep every byte.</em></h1>
 <p class="sub">${lostSource} of ${k} source symbols lost on the way; asupersync's fountain decoder rebuilt the picture, byte for byte.</p></div>
 <div class="pics"><div class="pic"><canvas width="${W}" height="${H}" id="in"></canvas><span>What arrived</span></div><div class="via"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>decode</div><div class="pic out"><canvas width="${W}" height="${H}" id="out"></canvas><span>✓ Rebuilt</span></div></div>
+<div class="strip">${strip}</div>
+<div class="legend"><span><i></i>source</span><span><i class="r"></i>repair</span><span><i class="x"></i>lost: ${lost.length} of ${sent} packets</span></div>
 <span class="url">asupersync.com/atp</span>
 <script>window.draw=async()=>{const rgb=new Uint8Array(await (await fetch(${JSON.stringify(payloadUrl)})).arrayBuffer());const lost=new Set(${JSON.stringify(lost.filter((esi) => esi < Number(k)))});for(const id of ["in","out"]){const ctx=document.getElementById(id).getContext("2d");const img=ctx.createImageData(${W},${H});for(let p=0;p<${W * H};p++){const gone=id==="in"&&lost.has(Math.floor(Math.floor(p/${W})/${rows}));const n=((p*2654435761)>>>24)&63;img.data.set(gone?[40+n,10+(n>>2),18+(n>>1),255]:[rgb[p*3],rgb[p*3+1],rgb[p*3+2],255],p*4)}ctx.putImageData(img,0,0)}}</script>`,
   );

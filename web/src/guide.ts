@@ -40,7 +40,7 @@ const SECTIONS: [id: string, title: string, body: string][] = [
   [
     "install",
     "Install",
-    `<p>${copy(`Asupersync ${facts.version} is on crates.io. It builds on stable Rust 1.95 or newer with edition 2024; only \`?\` on an \`Outcome\` needs nightly.`)}</p>
+    `<p>${copy(`Asupersync ${facts.version} is on crates.io. It builds on stable Rust 1.95 or newer with edition 2024, and on nightly \`?\` works on an \`Outcome\` too.`)}</p>
 ${codebox({ label: "Cargo.toml", source: `[dependencies]\nasupersync = "${facts.version}"`, lang: "toml" })}
 <p>${copy("The default features give you the runtime, the macros, the lab runtime and the service protocols. Turn on the rest as you need them:")}</p>
 <ul>${FEATURES.map(([f, what]) => `<li><code>${f}</code> ${copy(what)}</li>`).join("")}</ul>`,

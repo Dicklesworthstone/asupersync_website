@@ -57,7 +57,7 @@ function hero(o: HomeInput) {
 </div>
 <div class="hero-field">
 ${svg(run, still)}
-<canvas width="720" height="720" role="img" aria-label="A server region drawn as a large ring, holding one bubble per request in the order they arrived. Each bubble is a region with its tasks inside: open in blue, draining in amber, finalizing in violet, closed in green or grey; a violet ring marks an obligation held. The status line below the controls says what the run did."></canvas>
+<canvas width="720" height="720" role="img" aria-label="A server region drawn as a large ring, holding one bubble per request in the order they arrived. Each bubble is a region with its tasks inside: open in blue, draining in amber, finalizing in violet, closed in green (filled if it finished, a ring with amber dots if the cancel reached it and it drained clean); a violet ring marks an obligation held. The status line below the controls says what the run did."></canvas>
 <dl class="chips">
 ${chip("c-time", "Virtual time", `<span data-out="time">${v.time}</span>`, `<em class="slowmo">slow motion</em>`)}
 ${chip("c-live", "Tasks live", `<span data-out="live">${v.live}</span>`)}

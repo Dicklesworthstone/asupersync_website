@@ -76,7 +76,7 @@ function tests() {
     id: "tests",
     eyebrow: "Tests and fuzzing",
     title: "Tested at *every* layer.",
-    kicker: "Unit, integration, metamorphic and golden tests, structure-aware fuzzers, and a ledger for every `unsafe` block.",
+    kicker: "Unit, integration, metamorphic and golden tests, and structure-aware fuzzers for every parser, codec and protocol.",
     body: figure({
       name: "tests",
       kind: "record",
@@ -85,7 +85,7 @@ function tests() {
       body: `<dl class="counts">
 <div><dt>Test functions</dt><dd>${facts.fmt(facts.tests)}</dd><p>Unit tests inside the modules, integration suites, metamorphic and golden tests.</p></div>
 <div><dt>Fuzz targets</dt><dd>${facts.fmt(facts.fuzzTargets)}</dd><p>Structure-aware fuzzers for parsers, codecs, protocols and state machines.</p></div>
-<div><dt>Unsafe boundaries</dt><dd>${facts.unsafeLedger.rows}</dd><p>The main crate denies <code>unsafe</code>. Every exception in the workspace (${facts.fmt(facts.unsafeLedger.operations)} operations: reactor FFI, SIMD, OS calls, test harnesses) is in a ledger with its safety argument.</p></div>
+<div><dt>Commits</dt><dd>${facts.fmt(facts.commits)}</dd><p>Since ${facts.firstDate.slice(0, 4)}, across ${facts.tags} tagged releases.</p></div>
 <div><dt>Error codes</dt><dd>${facts.errorCodes}</dd><p>Stable <code>ASUP-E…</code> codes, each with a page that says what went wrong and what to do.</p></div>
 </dl>`,
       note: `${forbid} forbid \`unsafe\` outright. Counts from ${facts.head} (${facts.headDate}).`,
