@@ -4,7 +4,23 @@
  * same ones, so a figure's markup has the same shape before and after a run. Nothing here may import from
  * the build's own modules (they read the repository from disk).
  */
-import type { ActorsRun, BreakerRun, BudgetRun, ExploreRun, HedgeRun, LeakRun, RaceRun, RaptorqRun, Schedule, SeedsRun, SuperviseRun } from "./scenes";
+import type {
+  ActorsRun,
+  BreakerRun,
+  BudgetRun,
+  ExploreRun,
+  HedgeRun,
+  LeakRun,
+  RaceRun,
+  RaptorqRun,
+  Schedule,
+  SeedsRun,
+  SuperviseRun,
+  SweepSeed,
+  SweepVariant,
+  WordsLane,
+  WordsRun,
+} from "./scenes";
 import { short, shownTime } from "./scenes";
 
 export const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -397,3 +413,97 @@ export function symbolGrid(run: RaptorqRun, slots = 0) {
     '<i class="e"></i>'.repeat(blanks)
   );
 }
+
+/* ---------- Every word arrives ---------- */
+/**
+ * A text as one writer's reader received it: each word a span, marked `got` when it arrived and `lost`
+ * when the writer's tick dropped it, with that moment in `data-t` (virtual µs), so the figure can play the
+ * run back from the markup alone.
+ */
+export function wordsText(words: string[], lane: WordsLane) {
+  const at = new Map<number, [cls: string, t: number]>();
+  for (const [i, t] of lane.arrived) at.set(i, ["got", t]);
+  for (const [i, t] of lane.lost) at.set(i, ["lost", t]);
+  return words
+    .map((w, i) => {
+      const [cls, t] = at.get(i) ?? ["got", 0];
+      return `<span class="w ${cls}" data-t="${Math.round(t / 1000)}">${esc(w)}</span>`;
+    })
+    .join(" ");
+}
+/** A writer's count so far: words arrived and lost, of `total`; `inOrder` once the run is over (null while it plays). */
+export function tallyOf(got: number, lost: number, total: number, inOrder: boolean | null) {
+  const tail = lost ? `<em class="bad">${lost} lost</em>` : inOrder === null ? "" : `<em class="ok">${inOrder ? "every one, in order" : "every one"}</em>`;
+  return `<b>${got}</b><span>of ${total} arrived</span>${tail}`;
+}
+export const wordsTally = (run: WordsRun, which: "dropped" | "reserved") =>
+  tallyOf(run[which].arrived.length, run[which].lost.length, run.count, run[which].in_order);
+export const WORDS_SAY = {
+  done(run: WordsRun, engineMs: number | null) {
+    const d = run.dropped;
+    const r = run.reserved;
+    const dropped = d.lost.length
+      ? `the one-step <code>send</code> lost ${count(d.lost.length, "word")} of ${run.count}, with no error anywhere`
+      : `even the one-step <code>send</code> got every word through: the tick never beat the reader`;
+    return `<b>${head(engineMs)}:</b> a ${run.tick_ms} ms tick against a reader that stalls now and then. ${
+      dropped.charAt(0).toUpperCase() + dropped.slice(1)
+    }; reserve-then-send delivered all ${r.arrived.length}${r.in_order ? ", in order" : ""}${r.ticks ? `, through ${count(r.ticks, "tick")}` : ""}.`;
+  },
+  label: (run: WordsRun) => `${run.dropped.arrived.length} of ${run.count} words arrived with the dropped send, ${run.reserved.arrived.length} with reserve, then send`,
+  running: "Sending it through the lab…",
+  failed: failedSay,
+};
+
+/* ---------- Every seed, every oracle ---------- */
+/** The grid: one cell per seed, `ok` or `bad` once its run is back (`slots` cells in all, so the grid never changes size). */
+export function sweepCells(runs: (SweepSeed | undefined)[], slots: number) {
+  let html = "";
+  for (let i = 0; i < slots; i++) {
+    const r = runs[i];
+    html += `<i${r ? ` class="${r.passed ? "ok" : "bad"}"` : ""}></i>`;
+  }
+  return html;
+}
+export interface SweepTally {
+  seeds: number;
+  checks: number;
+  failing: number;
+  cancels: number;
+}
+export function sweepTally(runs: SweepSeed[]): SweepTally {
+  let checks = 0;
+  let failing = 0;
+  let cancels = 0;
+  for (const r of runs) {
+    checks += r.oracles;
+    if (!r.passed) failing++;
+    cancels += r.cancels;
+  }
+  return { seeds: runs.length, checks, failing, cancels };
+}
+export function sweepStats(t: SweepTally) {
+  const n = (k: number) => k.toLocaleString("en-US");
+  return `<div><dt>Seeds run</dt><dd>${n(t.seeds)}</dd></div><div><dt>Oracle verdicts</dt><dd>${n(t.checks)}</dd></div><div><dt>Requests cancelled</dt><dd>${n(t.cancels)}</dd></div><div class="${t.failing ? "bad" : "ok"}"><dt>Seeds failing</dt><dd>${n(t.failing)}</dd></div>`;
+}
+export const SWEEP_SAY = {
+  done(variant: SweepVariant, t: SweepTally, engineMs: number | null) {
+    const when = engineMs === null ? "Recorded when this page was built" : `Ran in ${engineMs < 1000 ? `${Math.round(engineMs)} ms` : `${(engineMs / 1000).toFixed(1)} s`}`;
+    const checks = t.checks.toLocaleString("en-US");
+    return variant === "correct"
+      ? `<b>${when}:</b> ${t.seeds} seeds, ${checks} oracle verdicts, <b class="ok">every one a pass</b>. The chaos task cancelled ${t.cancels} requests mid-flight, and every lease and reply slot was given back.`
+      : `<b>${when}:</b> the planted bug fails <b class="bad">${t.failing} of ${t.seeds} seeds</b>, each named by the oracle that caught it. Pick a red cell: its seed replays the same failure.`;
+  },
+  running: (k: number, of: number) => `Sweeping in the lab… ${k} of ${of} seeds`,
+  seed(r: SweepSeed, variant: SweepVariant) {
+    const verdict = r.passed
+      ? `<b class="ok">all ${r.oracles} oracles passed</b>`
+      : `<b class="bad">${r.failed.map((n) => `<code>${esc(n)}</code>`).join(", ")} failed</b>`;
+    return `<b>Seed ${r.seed}</b> · ${verdict} · ${count(r.cancels, "request")} cancelled · ${variant === "buggy" ? "with the bug" : "correct"} · trace <code>${short(r.fingerprint)}</code>`;
+  },
+  replayed: (r: SweepSeed, same: boolean) =>
+    same
+      ? `Replayed seed ${r.seed} from scratch: the same trace, <code>${short(r.fingerprint)}</code>, and the same verdict.`
+      : `Replayed seed ${r.seed}: the trace came back different.`,
+  hint: "Pick any cell to see its seed.",
+  failed: failedSay,
+};

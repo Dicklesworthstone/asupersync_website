@@ -20,6 +20,9 @@ import {
   RAPTORQ_MAX_PAYLOAD,
   STORM,
   STORM_COUNTS,
+  SWEEP,
+  TWO_CITIES,
+  WORDS,
   actorsRequest,
   breakerRequest,
   budgetRequest,
@@ -32,6 +35,9 @@ import {
   seedsRequest,
   stormRequest,
   superviseRequest,
+  sweepRequest,
+  wordsOf,
+  wordsRequest,
   type ActorsRun,
   type BreakerRun,
   type CancelTarget,
@@ -41,6 +47,8 @@ import {
   type Policy,
   type Report,
   type StormRun,
+  type SweepRun,
+  type WordsRun,
 } from "./scenes";
 import { runWasi } from "./wasi";
 
@@ -114,6 +122,13 @@ const PAGE: Record<string, object> = {
   actors: actorsRequest(),
   "actors, no crash": actorsRequest(0),
   "actors, 6 clients of 12 calls": actorsRequest(ACTORS.crash_at, 6, 12),
+  words: wordsRequest(wordsOf(TWO_CITIES)),
+  "words, at the slider's start": wordsRequest(wordsOf(TWO_CITIES), WORDS.min),
+  "words, at the slider's end": wordsRequest(wordsOf(TWO_CITIES), WORDS.max),
+  "words, one word": wordsRequest(["hello"]),
+  sweep: sweepRequest("correct", 1, 8),
+  "sweep, the bug": sweepRequest("buggy", 1, 8),
+  "sweep, one seed in detail": sweepRequest("buggy", 9, 1, true),
 };
 
 /**
@@ -1068,11 +1083,105 @@ describe("bad requests get an error, not a guess", () => {
   }
 });
 
+/* ---------- words ---------- */
+
+describe("words", () => {
+  const text = wordsOf(TWO_CITIES);
+  test("the page's run: the dropped send loses words, silently; reserve-then-send delivers every one, in order", async () => {
+    const run: WordsRun = await ok(wordsRequest(text));
+    expect(run.count).toBe(text.length);
+    const d = run.dropped;
+    const r = run.reserved;
+    expect(d.lost.length).toBeGreaterThan(0);
+    // Every word either arrived or was lost, once.
+    expect(new Set([...d.arrived, ...d.lost].map(([i]) => i)).size).toBe(text.length);
+    expect(d.arrived.length + d.lost.length).toBe(text.length);
+    // Each tick that won lost exactly one word.
+    expect(d.ticks).toBe(d.lost.length);
+    expect(r.arrived.map(([i]) => i)).toEqual(text.map((_, i) => i));
+    expect(r.lost).toEqual([]);
+    expect(r.in_order).toBe(true);
+    // The dropped writer's loss is no oracle's business: both runs end clean.
+    expect(d.oracles_passed && r.oracles_passed).toBe(true);
+  });
+  test("across the slider, reserve-then-send never loses a word, and a longer wait never loses more with the dropped send", async () => {
+    let before = Infinity;
+    for (let tick = WORDS.min; tick <= WORDS.max; tick += 3) {
+      const run: WordsRun = await ok(wordsRequest(text, tick));
+      expect(run.reserved.arrived.length).toBe(text.length);
+      expect(run.dropped.lost.length).toBeLessThanOrEqual(before);
+      before = run.dropped.lost.length;
+    }
+  });
+  test("arrival times rise, and every word that arrived came under its own number", async () => {
+    const run: WordsRun = await ok(wordsRequest(text));
+    for (const lane of [run.dropped, run.reserved]) {
+      const t = lane.arrived.map(([, at]) => at);
+      expect(t).toEqual([...t].sort((a, b) => a - b));
+      expect(Math.max(...t)).toBeLessThanOrEqual(lane.end_ns);
+    }
+  });
+  test("bad texts are refused", async () => {
+    for (const words of [[], [""], ["x".repeat(WORDS.maxChars + 1)], Array(WORDS.maxWords + 1).fill("a"), [7], "a b"]) {
+      expect((await engine({ op: "words", words })).error).toBeString();
+    }
+    expect((await engine({ op: "words" })).error).toBeString();
+    expect((await engine(wordsRequest(["a"], 0))).error).toBeString();
+  });
+});
+
+/* ---------- sweep ---------- */
+
+describe("sweep", () => {
+  const all = async (variant: "correct" | "buggy") => {
+    const runs = [];
+    for (let from = SWEEP.from; from < SWEEP.from + SWEEP.seeds; from += SWEEP.chunk) runs.push(...(await ok(sweepRequest(variant, from))).runs);
+    return runs as SweepRun["runs"];
+  };
+  test("the page's sweep: the correct code passes every oracle on every seed, with cancels landing", async () => {
+    const runs = await all("correct");
+    expect(runs).toHaveLength(SWEEP.seeds);
+    expect(runs.map((r) => r.seed)).toEqual(runs.map((_, i) => SWEEP.from + i));
+    expect(runs.filter((r) => !r.passed)).toEqual([]);
+    expect(runs.every((r) => r.leaked === 0 && r.oracles >= 20)).toBe(true);
+    expect(runs.reduce((s, r) => s + r.cancels, 0)).toBeGreaterThan(SWEEP.seeds / 4);
+    // No two seeds alike, nearly: the trace fingerprints are mostly distinct.
+    expect(new Set(runs.map((r) => r.fingerprint)).size).toBeGreaterThan(SWEEP.seeds * 0.9);
+  });
+  test("the planted bug: a minority of seeds fail, each by obligation_leak with a leaked lease", async () => {
+    const runs = await all("buggy");
+    const failing = runs.filter((r) => !r.passed);
+    expect(failing.length).toBeGreaterThan(0);
+    expect(failing.length).toBeLessThan(SWEEP.seeds / 4);
+    for (const r of failing) {
+      expect(r.failed).toContain("obligation_leak");
+      expect(r.leaked).toBeGreaterThan(0);
+      expect(r.cancels).toBeGreaterThan(0);
+    }
+  });
+  test("a seed replays: the same fingerprint and verdict alone, in a chunk, or in detail", async () => {
+    const chunk: SweepRun = await ok(sweepRequest("buggy", 1, 32));
+    const bad = chunk.runs.find((r) => !r.passed)!;
+    const alone: SweepRun = await ok(sweepRequest("buggy", bad.seed, 1, true));
+    const again = alone.runs[0]!;
+    expect(again.fingerprint).toBe(bad.fingerprint);
+    expect(again.failed).toEqual(bad.failed);
+    expect(again.violations!.find((v) => v.name === "obligation_leak")!.violation).toMatch(/Lease/);
+    // Without the bug, the same seed passes.
+    expect((await ok(sweepRequest("correct", bad.seed, 1))).runs[0].passed).toBe(true);
+  });
+  test("bad sweeps are refused", async () => {
+    for (const bad of [{ variant: "nope" }, { count: 0 }, { count: 65 }, { from: 0 }, { detail: "yes" }]) {
+      expect((await engine({ op: "sweep", ...bad })).error).toBeString();
+    }
+  });
+});
+
 /* ---------- the code the page shows ---------- */
 
 describe("the engine code the page shows", () => {
   test("is the scenario's own code, without the engine's bookkeeping", () => {
-    for (const name of ["race", "explore-bug", "explore-fixed", "leak-correct", "leak-leaky", "storm", "storm-work", "hedge", "breaker"]) {
+    for (const name of ["race", "explore-bug", "explore-fixed", "leak-correct", "leak-leaky", "storm", "storm-work", "hedge", "breaker", "words-dropped", "words-reserved", "sweep-reply"]) {
       const code = snippet(name);
       expect(code.trim().length).toBeGreaterThan(0);
       expect(code).not.toMatch(/site:|ledger|\bact\(|\blog\b|conn_log/);

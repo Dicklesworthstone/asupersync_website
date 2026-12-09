@@ -110,7 +110,7 @@ ${sized({ className: "race-say", attrs: 'data-out="say" aria-live="polite"' }, R
   RACE_SAY.running,
   RACE_SAY.failed("The engine's worker stopped: a long reason that wraps."),
 ])}
-${codebox({ label: "the race, as it ran", source: snippet("race"), lang: "rust", copy: false })}`,
+<details class="fold"><summary>The race, as it ran</summary>${codebox({ label: "the race, as it ran", source: snippet("race"), lang: "rust", copy: false })}</details>`,
       foot: `<ul class="fkey">${footItem('<i class="sw sw-run"></i>', "Racing", "The branch working toward its answer.")}${footItem('<i class="sw sw-cxl"></i>', "Lost", "Cancelled with `RaceLost`, cleaning up.")}${footItem('<i class="sw sw-plan"></i>', "Cut short", "Where a loser would have finished if it had been left to run.")}${footItem('<i class="sw sw-child"></i>', "Prefetch", "The task each branch spawned; a loser's is cancelled and drained with it.")}</ul>`,
     }),
   });
@@ -137,7 +137,7 @@ function hedging(o: CancelInput) {
       )}</div></div>
 <div class="hg-grid"><div class="hg-plot" data-out="chart" role="img" aria-label="${HEDGE_SAY.label(run)}">${hedgeChart(run)}</div><dl class="hg-stats" data-out="stats">${hedgeStats(run)}</dl></div>
 ${sized({ className: "hg-say", attrs: 'data-out="say" aria-live="polite"' }, HEDGE_SAY.done(run, null), [HEDGE_SAY.done(widest, 88.8), HEDGE_SAY.running, HEDGE_SAY.failed("The engine's worker stopped: a long reason that wraps.")])}
-${codebox({ label: "each request, as it ran", source: snippet("hedge"), lang: "rust", copy: false })}`,
+<details class="fold"><summary>Each hedged request, as it ran</summary>${codebox({ label: "each request, as it ran", source: snippet("hedge"), lang: "rust", copy: false })}</details>`,
       foot: `<ul class="fkey">${footItem('<i class="sw sw-hbase"></i>', "One call", "Every request waits for its replica, however slow.")}${footItem('<i class="sw sw-hours"></i>', "Hedged", "A backup goes out after the delay; the first answer wins.")}${footItem('<i class="sw sw-cxl"></i>', "Hedge delay", "When the backup goes out. The call that loses is cancelled, cleans up and aborts its lease before the request returns.")}</ul>`,
     }),
   });

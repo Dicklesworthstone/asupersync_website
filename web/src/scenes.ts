@@ -600,3 +600,84 @@ export interface ActorsRun {
   events_count: number;
   engine_ms: number;
 }
+
+/* ---------- Every word arrives: a send raced against a timer, dropped or reserved ---------- */
+/** The opening of A Tale of Two Cities (Charles Dickens, 1859; in the public domain): the text the figure sends. */
+export const TWO_CITIES =
+  "It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of foolishness, it was the epoch of belief, it was the epoch of incredulity, it was the season of Light, it was the season of Darkness, it was the spring of hope, it was the winter of despair, we had everything before us, we had nothing before us, we were all going direct to Heaven, we were all going direct the other way";
+/** The engine's limits on a text: how many words, and how long each may be. */
+export const WORDS = { tick_ms: 6, read_ms: 4, seed: 11, min: 2, max: 20, maxWords: 240, maxChars: 40 };
+/** A text as the words the engine sends: split on white space, each cut to the engine's longest word, at most `maxWords`. */
+export const wordsOf = (text: string) =>
+  text
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, WORDS.maxWords)
+    .map((w) => [...w].slice(0, WORDS.maxChars).join(""));
+export const wordsRequest = (words: string[], tick = WORDS.tick_ms, seed = WORDS.seed) => ({
+  op: "words",
+  words,
+  tick_ms: tick,
+  read_ms: WORDS.read_ms,
+  seed,
+});
+/** One writer's run. `arrived` and `lost` are [word index, virtual ns]: when the reader took it, or when the tick dropped it. */
+export interface WordsLane {
+  arrived: [number, number][];
+  lost: [number, number][];
+  ticks: number;
+  in_order: boolean;
+  end_ns: number;
+  oracles_passed: boolean;
+  oracles: number;
+}
+export interface WordsRun {
+  seed: number;
+  count: number;
+  tick_ms: number;
+  read_ms: number;
+  capacity: number;
+  /** `tx.send(cx, word)` raced against the tick with `Select`, which drops the loser: the select! way. */
+  dropped: WordsLane;
+  /** `tx.reserve(cx)` raced against the tick the same way, then `permit.send(word)`. */
+  reserved: WordsLane;
+  engine_ms: number;
+}
+
+/* ---------- Every seed, every oracle: a small server under chaos, seed after seed ---------- */
+/** Seeds per sweep, and per request to the engine (the page asks in chunks and draws each as it lands). */
+export const SWEEP = { seeds: 512, chunk: 64, from: 1 };
+export type SweepVariant = "correct" | "buggy";
+export const sweepRequest = (variant: SweepVariant, from = SWEEP.from, count = SWEEP.chunk, detail = false) => ({
+  op: "sweep",
+  variant,
+  from,
+  count,
+  detail,
+});
+export interface SweepSeed {
+  seed: number;
+  passed: boolean;
+  /** The oracles that failed, by name. */
+  failed: string[];
+  fingerprint: string;
+  /** Requests the chaos task cancelled while they were still open. */
+  cancels: number;
+  leaked: number;
+  steps: number;
+  /** How many oracles judged the run. */
+  oracles: number;
+  /** With `detail`: what each failing oracle said. */
+  violations?: { name: string; violation: string }[];
+}
+export interface SweepRun {
+  variant: SweepVariant;
+  from: number;
+  count: number;
+  /** Requests per run, and the chance the chaos task cancels any one of them. */
+  requests: number;
+  cancel_pct: number;
+  runs: SweepSeed[];
+  sweep_ms: number;
+  engine_ms: number;
+}

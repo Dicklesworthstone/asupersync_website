@@ -13,6 +13,9 @@ import {
   ACTOR_CLIENTS,
   ACTOR_CRASHES,
   FOUNTAIN,
+  SWEEP,
+  TWO_CITIES,
+  WORDS,
   actorsRequest,
   breakerRequest,
   budgetRequest,
@@ -25,6 +28,9 @@ import {
   seedsRequest,
   stormRequest,
   superviseRequest,
+  sweepRequest,
+  wordsOf,
+  wordsRequest,
   type ActorsRun,
   type BreakerRun,
   type BudgetRun,
@@ -37,6 +43,9 @@ import {
   type SeedsRun,
   type StormRun,
   type SuperviseRun,
+  type SweepRun,
+  type SweepVariant,
+  type WordsRun,
 } from "./scenes";
 import { engineStamp, recordedEngineStamp } from "./stamp";
 import { runWasi } from "./wasi";
@@ -113,6 +122,16 @@ const picture = readFileSync(join(root, "static/fountain.rgb"));
 if (picture.length !== FOUNTAIN.width * FOUNTAIN.height * 3) throw Error(`static/fountain.rgb is ${picture.length} bytes, not ${FOUNTAIN.width} × ${FOUNTAIN.height} × 3`);
 const lossDrop = Math.round(((picture.length / FOUNTAIN.symbol + FOUNTAIN.repair) * FOUNTAIN.loss) / 100);
 const raptorq = await engine<RaptorqRun>(raptorqRequest(lossDrop, FOUNTAIN.repair, FOUNTAIN.seed, picture.toString("base64"), FOUNTAIN.symbol));
+const twoCities = wordsOf(TWO_CITIES);
+const words = await engine<WordsRun>(wordsRequest(twoCities));
+// The slider's ends and a middle, so the words figure's status line keeps room for what they say.
+const wordsRoom = await Promise.all([WORDS.min, 12, WORDS.max].map((tick) => engine<WordsRun>(wordsRequest(twoCities, tick))));
+const sweepAll = async (variant: SweepVariant) => {
+  const chunks: SweepRun[] = [];
+  for (let from = SWEEP.from; from < SWEEP.from + SWEEP.seeds; from += SWEEP.chunk) chunks.push(await engine<SweepRun>(sweepRequest(variant, from)));
+  return chunks;
+};
+const sweep = { correct: await sweepAll("correct"), buggy: await sweepAll("buggy") };
 console.log(`Engine ran ${requests} requests in ${(performance.now() - t0).toFixed(0)} ms.`);
 
 // The page's claims about the recorded runs, checked: a figure that says "all oracles passed" or "the lab
@@ -140,6 +159,21 @@ if (!hedge.report.oracles_passed || !hedge.baseline.oracles_passed || hedge.hedg
 for (const r of [breaker.off, breaker.on]) if (!r.report.oracles_passed || r.obligations.leaked !== 0) throw Error("breaker: an oracle failed or a connection lease leaked");
 if (!breaker.on.states.some((s) => s.state === "open") || breaker.on.states.at(-1)?.state !== "closed") throw Error("breaker: the breaker didn't open during the outage and close after it");
 if (breaker.on.totals.time_waiting_on_failures_ns >= breaker.off.totals.time_waiting_on_failures_ns) throw Error("breaker: the breaker didn't cut the time spent waiting on failures");
+for (const r of [words, ...wordsRoom]) {
+  if (r.reserved.arrived.length !== r.count || r.reserved.lost.length !== 0 || !r.reserved.in_order) throw Error("words: reserve-then-send didn't deliver every word in order");
+  if (r.dropped.arrived.length + r.dropped.lost.length !== r.count) throw Error("words: the dropped writer's words don't add up");
+  if (!r.dropped.oracles_passed || !r.reserved.oracles_passed) throw Error("words: an oracle failed");
+}
+if (words.dropped.lost.length === 0) throw Error("words: the recorded run lost no words; the figure would show no difference");
+{
+  const correct = sweep.correct.flatMap((c) => c.runs);
+  const buggy = sweep.buggy.flatMap((c) => c.runs);
+  if (correct.length !== SWEEP.seeds || buggy.length !== SWEEP.seeds) throw Error("sweep: a chunk came back short");
+  if (!correct.every((r) => r.passed && r.leaked === 0)) throw Error(`sweep: the correct code failed seed ${correct.find((r) => !r.passed)?.seed}`);
+  const failing = buggy.filter((r) => !r.passed);
+  if (failing.length === 0 || failing.length > SWEEP.seeds / 4) throw Error(`sweep: the planted bug failed ${failing.length} of ${SWEEP.seeds} seeds; the figure is tuned for a rare bug`);
+  if (!failing.every((r) => r.failed.includes("obligation_leak") && r.leaked > 0)) throw Error("sweep: a failing seed wasn't named by obligation_leak");
+}
 
 /* ---------- Scripts ---------- */
 const bundle = await Bun.build({
@@ -215,8 +249,8 @@ page({
     hero: storm,
     regions: { budget },
     cancel: { run: hero, race, hedge },
-    obligations: { leak },
-    lab: { explore, seeds },
+    obligations: { leak, words, wordsRoom },
+    lab: { explore, seeds, sweep },
     actors: { actors: actorsRun, actorsRoom, supervise },
     stack: { breaker, raptorq, payloadUrl: asset("/fountain.rgb"), engineRelease },
   }),

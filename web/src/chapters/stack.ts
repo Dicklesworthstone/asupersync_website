@@ -224,7 +224,7 @@ ${sized({ className: "bk-say", attrs: 'data-out="say" aria-live="polite"' }, BRE
   BREAKER_SAY.running,
   BREAKER_SAY.failed("The engine's worker stopped: a long reason that wraps."),
 ])}
-${codebox({ label: "each request, as it ran", source: snippet("breaker"), lang: "rust", copy: false })}`,
+<details class="fold"><summary>Each request through the breaker, as it ran</summary>${codebox({ label: "each request, as it ran", source: snippet("breaker"), lang: "rust", copy: false })}</details>`,
       foot: `<ul class="fkey">${footItem('<i class="sw sw-bok"></i>', "Answered", "The service replied.")}${footItem('<i class="sw sw-bfail"></i>', "Failed after waiting", "The caller waited out the timeout on a dead service.")}${footItem('<i class="sw sw-bfast"></i>', "Turned away at once", "The open breaker failed the call immediately.")}${footItem('<i class="sw sw-bflight"></i>', "In flight", "Calls waiting at that moment.")}${footItem('<i class="sw sw-bopen"></i>', "Breaker open", "Above the second run: closed, open, or half-open while a probe tests the service.")}</ul>`,
     }),
   });

@@ -96,9 +96,9 @@ ${(() => {
   const code = snippet("actors");
   const at = code.indexOf("async fn ledger_client");
   if (at < 0) throw Error("actors: the engine's actors snippet has no ledger_client");
-  return `<div class="ac-code">${codebox({ label: "the ledger, as it ran", source: code.slice(0, at).trimEnd(), lang: "rust", copy: false })}${codebox({ label: "a client, as it ran", source: code.slice(at), lang: "rust", copy: false })}</div>`;
+  return `<details class="fold"><summary>The ledger and a client, as they ran</summary><div class="ac-code">${codebox({ label: "the ledger, as it ran", source: code.slice(0, at).trimEnd(), lang: "rust", copy: false })}${codebox({ label: "a client, as it ran", source: code.slice(at), lang: "rust", copy: false })}</div></details>`;
 })()}`,
-      note: "A real `GenServer` under a `ManagedSupervisor`, one-for-one with a 20 ms backoff, and a real monitor. On the crash, the ledger aborts the reply it owes and stops; the next generation starts from a zero balance, and the callers retry.",
+      note: "A real `GenServer` under a one-for-one `ManagedSupervisor` (20 ms backoff), watched by a real monitor.",
       foot: `<ul class="fkey">${footItem('<i class="sw sw-acall"></i>', "Call", "A request; its reply is an obligation the runtime tracks.")}${footItem('<i class="sw sw-areply"></i>', "Reply", "The obligation committed.")}${footItem('<i class="sw sw-acast"></i>', "Cast", "Fire and forget.")}${footItem('<i class="sw sw-aerr"></i>', "Crash, error", "The server fails; the caller in flight gets an error, and its obligation is aborted, not leaked.")}${footItem('<i class="sw sw-adown"></i>', "DOWN, restart", "The monitor is told; the supervisor starts a new generation.")}</ul>`,
     }),
   });

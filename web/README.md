@@ -8,6 +8,8 @@ Each figure is tagged with where its numbers come from:
   - the hero: up to 256 requests, each in a region of its own, with the server cancelled mid-flight, drawn on a canvas;
   - the timeline, the race, hedged requests (latency histograms of the same requests with and without a backup call);
   - the budget, the leak, the schedule search, the seeds;
+  - every word arrives: the opening of *A Tale of Two Cities* (or the visitor's own words) sent word by word through one channel by two writers, a one-step `send` raced against a tick with `combinator::Select` (which drops the loser, as `tokio::select!` does) and `reserve`, then `send`;
+  - every seed, every oracle: 512 seeds of a small server under the lab's `ChaosConfig` and a chaos task that cancels requests mid-flight, each run judged by every oracle, with and without a planted bug (one missing lease abort), and any seed replayed on demand;
   - a circuit breaker through an outage, run without and with the breaker;
   - a supervised GenServer, its clients and a monitor, crashed when the visitor says, drawn as a sequence chart;
   - the supervisor;
@@ -45,9 +47,11 @@ The build also stops if a recorded run contradicts the page. Examples:
 - the breaker not opening during the outage and closing after it;
 - a GenServer run failing an oracle or leaking a reply, or the recorded one not crashing and restarting exactly once;
 - the leak not caught, or the mutex fix failing a schedule;
-- the RaptorQ decode failing, or returning other bytes than the picture's.
+- the RaptorQ decode failing, or returning other bytes than the picture's;
+- reserve-then-send losing a word or delivering out of order, or the dropped send losing none;
+- the correct code failing any seed of the sweep, or the planted bug failing none, more than a quarter, or one without `obligation_leak`.
 
-`bun run stills` draws the share images from the built pages: the hero's recorded run at the height of its drain, the guide's code, and the RaptorQ picture as it arrived and as it was rebuilt.
+`bun run stills` draws the share images from the built pages: the hero's recorded run at the height of its drain, the guide's code, and the RaptorQ picture as it arrived and as it was rebuilt, over the strip of packets sent with the lost ones marked.
 
 `bun run test` type-checks and runs the engine tests. `bun run smoke [origin]` checks a running copy in Chrome, by default https://asupersync.com:
 - status codes;

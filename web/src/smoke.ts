@@ -3,8 +3,9 @@
  * visitor meets it. HTTP first: the pages, the 404, the old site's addresses, the engine's content type, and
  * caching of hashed files (and not of a 404 among them). Then in Chrome: no code box scrolls up and down;
  * the hero replays the build's run to the same trace; every live figure runs the engine when its control is
- * used and shows the result (the budget, the timeline, the race, hedging, the leak, the schedule search, the
- * seeds, the GenServer, the supervisor, the breaker and the RaptorQ decode); no figure fails to start, and
+ * used and shows the result (the budget, the timeline, the race, hedging, the leak, the words, the schedule
+ * search, the sweep, the seeds, the GenServer, the supervisor, the breaker and the RaptorQ decode); no figure
+ * fails to start, and
  * nothing logs an error.
  */
 import { chromium, type Page } from "playwright-core";
@@ -149,6 +150,24 @@ const say = (p: Page, name: string, out = "say") => p.locator(`[data-fig="${name
   // The list the figure writes, not the hidden copies that keep its room.
   const failed = await fig.locator('[data-out="oracles"] li[data-ok="false"] code').allInnerTexts();
   expect(failed.includes("obligation_leak"), `the lab catches the forgotten abort (${failed.join(", ")})`);
+}
+// Every word arrives: a longer wait loses fewer words with the dropped send, and reserve-then-send loses none.
+{
+  const fig = await figure(page, "words");
+  await fig.locator('[data-range="tick"] input').fill("12");
+  await page.waitForFunction(() => /a 12 ms tick/.test(document.querySelector('[data-fig="words"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 30000 });
+  const text = await say(page, "words");
+  const lost = await fig.locator('[data-out="text-reserved"] .w.lost').count();
+  expect(/Ran in/.test(text) && /delivered all 85, in order/.test(text) && lost === 0, `reserve-then-send delivers every word (${text.slice(0, 120)}…)`);
+}
+// Every seed, every oracle: planting the bug fails some seeds, each by obligation_leak, and opens the first.
+{
+  const fig = await figure(page, "sweep");
+  await fig.locator('[data-seg="variant"] button[data-v="buggy"]').click();
+  await page.waitForFunction(() => /the planted bug fails/.test(document.querySelector('[data-fig="sweep"] [data-out="say"]')?.textContent ?? ""), null, { timeout: 60000 });
+  const bad = await fig.locator(".sw-grid i.bad").count();
+  await page.waitForFunction(() => /obligation_leak/.test(document.querySelector('[data-fig="sweep"] [data-out="which"]')?.textContent ?? ""), null, { timeout: 30000 });
+  expect(bad > 0 && bad < 512, `the sweep finds the planted bug in some seeds, not all (${bad} of 512)`);
 }
 // The search: the fix passes every schedule, and the search is exhausted.
 {
